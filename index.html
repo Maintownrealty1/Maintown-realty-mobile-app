@@ -5094,6 +5094,7 @@
           <div class="toggle-pill-row" style="margin-bottom:14px;">
             <button type="button" class="toggle-pill active" id="s5-landlord-mode-existing" data-mode="existing">Existing Landlord/Owner</button>
             <button type="button" class="toggle-pill" id="s5-landlord-mode-new" data-mode="new">New Landlord/Owner</button>
+            <button type="button" class="toggle-pill" id="s5-landlord-mode-self" data-mode="self">I own this property</button>
           </div>
 
           <div id="s5-existing-landlord-wrap">
@@ -5103,6 +5104,16 @@
                 <!-- populated dynamically -->
               </select>
             </div>
+          </div>
+
+          <div id="s5-self-wrap" style="display:none;">
+            <div class="s5-notice-box" style="margin-bottom:12px;">
+              <i data-lucide="shield-check" class="w-5 h-5"></i>
+              <p>You are listing a property that you own. Upload your title documents here. MainTown Legal checks that the name on the title matches your verified identity before the listing goes live. If the title is in someone else's name, choose Existing or New Landlord/Owner instead.</p>
+            </div>
+            <p class="s5-section-label" style="margin:0 0 4px;"><i data-lucide="scroll-text" class="w-4 h-4 text-purple-400"></i><span>Your title documents</span></p>
+            <p class="modal-sub" style="margin-bottom:10px; text-align:left;">Select the document you hold for this property and upload it. A utility bill is accepted only as a supporting document, never on its own.</p>
+            <div id="ag-doc-options"></div>
           </div>
 
           <div id="s5-new-landlord-wrap" style="display:none;">
@@ -12956,6 +12967,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
         phone: (u && u.phone) || null, email: (u && u.email) || null,
         agentName: l.agentName || null, ownerId: l.ownerId || null,
         ...(l.awaitingLandlord === true ? { verification: 'awaiting_landlord' } : {}),
+        ...(l.ownerAgent === true ? { ownerAgent: true } : {}),
         companyUid: (function () { try { const c = l.companyId || l.enterpriseId; const cu = c && (loadAppState().users || {})[c]; return (cu && cu.supabaseUserId) ? String(cu.supabaseUserId) : null; } catch (e) { return null; } })(),
         staffUid: (function () { try { const sId = l.listedByStaffId || l.staffId; const su = sId && (loadAppState().users || {})[sId]; return (su && su.supabaseUserId) ? String(su.supabaseUserId) : null; } catch (e) { return null; } })(),
         ownerUid: (u && u.supabaseUserId) ? String(u.supabaseUserId) : (typeof uidOf === 'function' ? (uidOf(l.ownerId) !== l.ownerId ? uidOf(l.ownerId) : null) : null),
@@ -18186,12 +18198,25 @@ This voucher is auto-generated and serves as proof of settlement.`;
       nights: msg.nights, dailyDebitLabel: msg.dailyDebitLabel,
       propertyAddress: msg.propertyAddress, checkIn: msg.checkIn, checkOut: msg.checkOut,
       tenantId: tenantId || null,
+      tenantSignature: msg.tenantSignature || null,
       partyIds: Array.from(new Set(parties)),
       createdAt: Date.now()
     };
     appState.agreements.unshift(rec);
     saveAppState(appState);
     return rec;
+  }
+  // Keep the countersigner's drawn signature on the tenant's copies so the downloaded PDF shows it.
+  function attachCountersignatureToCopies(h) {
+    if (!h || !h.landlordSignature || h.landlordSignature.mode !== 'draw') return;
+    const same = (m) => m && m.listingTitle === h.listingTitle && m.tenantName === (h.tenantName || m.tenantName);
+    let touched = false;
+    appState = loadAppState();
+    (appState.agreements || []).forEach(a => { if (same(a)) { a.landlordSignature = h.landlordSignature; touched = true; } });
+    if (touched) saveAppState(appState);
+    let convTouched = false;
+    (conversations || []).forEach(c => (c.messages || []).forEach(m => { if (m.type === 'lease-doc' && same(m)) { m.landlordSignature = h.landlordSignature; convTouched = true; } }));
+    if (convTouched) saveConversations();
   }
   // Agreements signed before this vault existed live only as chat messages;
   // pull them in so they become downloadable from the portfolio too.
@@ -18299,7 +18324,8 @@ This voucher is auto-generated and serves as proof of settlement.`;
       eventStartTime: (listing.type === 'event' && checkoutEvent && checkoutEvent.hours) ? checkoutEvent.startTime : undefined,
       eventEndTime: (listing.type === 'event' && checkoutEvent && checkoutEvent.hours) ? checkoutEvent.endTime : undefined,
       eventHours: (listing.type === 'event' && checkoutEvent && checkoutEvent.hours) ? checkoutEvent.hours : undefined,
-      guests: (listing.type === 'event' && checkoutEvent) ? checkoutEvent.guests : undefined
+      guests: (listing.type === 'event' && checkoutEvent) ? checkoutEvent.guests : undefined,
+      tenantSignature: (checkoutTenantSignature && checkoutTenantSignature.mode === 'draw') ? checkoutTenantSignature : undefined
     });
     conv.status = 'active';
     saveConversations();
@@ -18837,6 +18863,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
       : { mode: 'type', data: hrSigTypeInput.value.trim() };
     handover.landlordSignedAt = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
     handover.status = 'completed';
+    try { attachCountersignatureToCopies(handover); } catch (e) {}
     if (!handover.docId) saveHandover();
     if (countersignReminderTimer) { clearInterval(countersignReminderTimer); countersignReminderTimer = null; }
 
@@ -21476,16 +21503,64 @@ This voucher is auto-generated and serves as proof of settlement.`;
       : `<option value="">No existing Landlords/Owners yet — use "New Landlord/Owner"</option>`;
   }
 
+  // Owner-agent: an agent listing a property they own themselves. No landlord to approve it; the agent uploads
+  // their own title documents and MainTown Legal checks the name on the title against the agent's verified identity.
+  let agSelectedDocs = {}; // docId -> { fileName, fileUrl, fileKey }
+  function renderAgDocOptions() {
+    const wrap = document.getElementById('ag-doc-options'); if (!wrap) return;
+    const t = (document.getElementById('s5-listing-type') || {}).value || 'rent';
+    agSelectedDocs = {};
+    wrap.innerHTML = docTypesFor(t).map(d => `
+      <div class="lv-doc-row" data-doc-id="${d.id}">
+        <label class="agree-row" style="margin-bottom:0;">
+          <input type="checkbox" class="agree-checkbox ag-doc-checkbox" data-doc-id="${d.id}">
+          <span>${d.label}</span>
+        </label>
+        <div class="s5-upload-box ag-doc-upload" data-doc-id="${d.id}" style="display:none;">
+          <i data-lucide="upload-cloud" class="w-5 h-5"></i>
+          <span class="ag-doc-upload-label">Upload ${d.label}</span>
+          <input type="file" class="ag-doc-file" data-doc-id="${d.id}" hidden accept="image/*,.pdf">
+        </div>
+      </div>`).join('');
+    if (window.lucide) lucide.createIcons();
+  }
+  document.getElementById('ag-doc-options').addEventListener('change', (e) => {
+    const cb = e.target.closest('.ag-doc-checkbox'), fi = e.target.closest('.ag-doc-file');
+    if (cb) {
+      const id = cb.dataset.docId, box = document.querySelector(`.ag-doc-upload[data-doc-id="${id}"]`);
+      box.style.display = cb.checked ? 'flex' : 'none';
+      if (!cb.checked) delete agSelectedDocs[id];
+    } else if (fi && fi.files.length) {
+      const id = fi.dataset.docId, file = fi.files[0], docKey = MediaStore.newKey('doc');
+      agSelectedDocs[id] = { fileName: file.name, fileUrl: MediaStore.store(docKey, file), fileKey: docKey };
+      const box = fi.closest('.ag-doc-upload'); box.classList.add('has-file'); box.querySelector('.ag-doc-upload-label').textContent = file.name;
+    }
+  });
+  document.getElementById('ag-doc-options').addEventListener('click', (e) => {
+    const box = e.target.closest('.ag-doc-upload');
+    if (box && !e.target.closest('input[type=file]')) box.querySelector('.ag-doc-file').click();
+  });
+  document.getElementById('s5-listing-type').addEventListener('change', () => { if (s5LandlordMode === 'self') renderAgDocOptions(); });
+
   function setLandlordMode(mode) {
+    // Sales staff list for a company or a client, never as the property owner themselves.
+    if (mode === 'self' && currentUserRole === 'enterprise_staff') mode = 'existing';
+    const prev = s5LandlordMode;
     s5LandlordMode = mode;
     document.getElementById('s5-landlord-mode-existing').classList.toggle('active', mode === 'existing');
     document.getElementById('s5-landlord-mode-new').classList.toggle('active', mode === 'new');
+    const selfPill = document.getElementById('s5-landlord-mode-self');
+    selfPill.classList.toggle('active', mode === 'self');
+    selfPill.style.display = currentUserRole === 'enterprise_staff' ? 'none' : '';
     document.getElementById('s5-existing-landlord-wrap').style.display = mode === 'existing' ? 'block' : 'none';
     document.getElementById('s5-new-landlord-wrap').style.display = mode === 'new' ? 'block' : 'none';
+    document.getElementById('s5-self-wrap').style.display = mode === 'self' ? 'block' : 'none';
     if (mode === 'existing') populateExistingLandlordSelect();
+    if (mode === 'self' && prev !== 'self') renderAgDocOptions();
   }
   document.getElementById('s5-landlord-mode-existing').addEventListener('click', () => setLandlordMode('existing'));
   document.getElementById('s5-landlord-mode-new').addEventListener('click', () => setLandlordMode('new'));
+  document.getElementById('s5-landlord-mode-self').addEventListener('click', () => setLandlordMode('self'));
 
   // Simulated Automated Invitation (WhatsApp/SMS/Email) to the Landlord/Owner,
   // reusing the same welcomeAlerts log the Claim flow already reads from, plus
@@ -21598,8 +21673,21 @@ This voucher is auto-generated and serves as proof of settlement.`;
     }
 
     let landlordUser, landlordName, landlordPhone, landlordEmail, landlordBankAccount, landlordBankName;
+    const ownerSelf = (s5LandlordMode === 'self' && currentUserRole !== 'enterprise_staff');
+    let selfDocs = [], selfLegalKey = null;
 
-    if (s5LandlordMode === 'existing') {
+    if (ownerSelf) {
+      const boxes = Array.from(document.querySelectorAll('.ag-doc-checkbox:checked'));
+      if (!boxes.length) { showToast('Select the title document you hold for this property and upload it'); return; }
+      if (boxes.some(cb => !agSelectedDocs[cb.dataset.docId])) { showToast('Please upload a file for every document type you selected'); return; }
+      if (boxes.every(cb => (allDocTypes().find(d => d.id === cb.dataset.docId) || {}).supportingOnly)) { showToast(SUPPORT_ONLY_MSG); return; }
+      selfDocs = boxes.map(cb => { const doc = allDocTypes().find(d => d.id === cb.dataset.docId); return { id: doc.id, label: doc.label, ...agSelectedDocs[doc.id] }; });
+      landlordUser = ensureWalletRecord(getCurrentUserId());
+      landlordName = landlordUser.legalName || landlordUser.name || (document.getElementById('reg-fullname')?.value || '').trim() || 'Agent';
+      landlordPhone = landlordUser.phone || ''; landlordEmail = landlordUser.email || '';
+      landlordBankAccount = (landlordUser.settlementBank && landlordUser.settlementBank.accountNumber) || '';
+      landlordBankName = (landlordUser.settlementBank && landlordUser.settlementBank.bankName) || '';
+    } else if (s5LandlordMode === 'existing') {
       const selectedId = document.getElementById('s5-existing-landlord-select').value;
       if (!selectedId) { showToast('Please select an existing Landlord/Owner'); return; }
       landlordUser = ensureWalletRecord(selectedId);
@@ -21641,6 +21729,16 @@ This voucher is auto-generated and serves as proof of settlement.`;
 
     const agentName = (currentUserRole === 'enterprise_staff') ? (mgSessionManager().name || 'Your agency') : ((document.getElementById('reg-fullname')?.value || '').trim() || 'Agent');
     const newId = Date.now();
+    if (ownerSelf) {
+      showToast('Sending your documents securely to MainTown Legal...');
+      try {
+        selfLegalKey = await LegalBridge.submitPropertyDocs({ id: newId, title, type, ownerId: getCurrentUserId(), agentId: getCurrentUserId(), agentName: null, ownerAgent: true, address: composeListingLocation(address, cityId, areaId), listingData: { id: newId, photoKeys: s5PendingPhotoKeys.slice(), videoKey: s5PendingVideoKey } }, selfDocs, landlordUser);
+      } catch (err) {
+        console.warn('[MainTown] legal submit failed', err);
+        showToast(err && err.userMessage ? err.userMessage : 'We could not send your documents. Check your connection and try again.');
+        return;
+      }
+    }
     const feeFields = getFeeFieldsFromForm('s5');
     // A newly submitted listing is never published straight to the Tenant
     // feed — it stays out of `listingsFeed` entirely until Landlord
@@ -21674,7 +21772,11 @@ This voucher is auto-generated and serves as proof of settlement.`;
       ...getHostExtras('s5', type)
     };
     if (currentUserRole === 'enterprise_staff') { baseFields.clientOwned = true; baseFields.listedBy = 'enterprise'; baseFields.agentId = undefined; baseFields.agentName = undefined; }
-    if (landlordUser.hasServerLogin && landlordUser.supabaseUserId) { baseFields.awaitingLandlord = true; baseFields.serverFlow = true; }   // sent to the server now; the landlord approves there
+    if (ownerSelf) {
+      // The agent owns it: it is a direct (owner) listing, so no agent split applies, and there is no landlord to wait for.
+      Object.assign(baseFields, { listedBy: 'landlord', listedByRole: 'LANDLORD', ownerAgent: true, agentName: null, agentPhoto: null, landlordName, landlordPhoto: currentUserSelfieDataUrl || null,
+        titleDocuments: selfDocs, propertyProof: { key: propKey(baseFields.location), address, cityId, areaId } });
+    } else if (landlordUser.hasServerLogin && landlordUser.supabaseUserId) { baseFields.awaitingLandlord = true; baseFields.serverFlow = true; }   // sent to the server now; the landlord approves there
     let listingData;
     if (type === 'rent') {
       const monthly = Math.round(annual / 12);
@@ -21691,7 +21793,8 @@ This voucher is auto-generated and serves as proof of settlement.`;
     agentListings.unshift({
       id: newId + 1, title, address, type, annual, landlordName, landlordPhone, landlordEmail,
       landlordBankAccount, landlordBankName, ownerId: landlordUser.id, agentId: getCurrentUserId(),
-      agentName, status: 'draft', workflowStatus: 'PENDING_LANDLORD_VERIFICATION',
+      agentName, status: 'draft', workflowStatus: ownerSelf ? 'LEGAL_REVIEW' : 'PENDING_LANDLORD_VERIFICATION',
+      ...(ownerSelf ? { ownerAgent: true, legalReviewKey: selfLegalKey, titleDocuments: selfDocs } : {}),
       listingId: newId, hasVideo: s5PendingHasVideo, listingData,
       ...(currentUserRole === 'enterprise_staff' ? { clientOwned: true, companyId: mgSessionManager().id, staffId: getCurrentUserId() } : {})
     });
@@ -21700,7 +21803,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
     // Automated Invitation & Landlord Flow: notify the Landlord/Owner via
     // WhatsApp/SMS/Email to confirm payout details, approve the listing, and
     // upload title documents.
-    sendLandlordVerificationInvite(landlordUser, title, agentName);
+    if (!ownerSelf) sendLandlordVerificationInvite(landlordUser, title, agentName);
 
     s5PendingPhotoCount = 0;
     s5PendingHasVideo = false;
@@ -21724,8 +21827,10 @@ This voucher is auto-generated and serves as proof of settlement.`;
     setLegalPct('s5', 5);
     setServiceChargeMode('s5', 'self');
 
+    agSelectedDocs = {};
     document.getElementById('s5-tab-mine').click();
-    showToast(`Sent to ${landlordName} for verification via WhatsApp, SMS & Email`);
+    if (ownerSelf) { if (selfLegalKey) LegalPoll.start(); showToast('Sent to MainTown Legal. It goes live once your title documents are approved.'); }
+    else showToast(`Sent to ${landlordName} for verification via WhatsApp, SMS & Email`);
   });
 
   // ---- Landlord Verification Modal: render the multi-select title document
@@ -26676,6 +26781,10 @@ This voucher is auto-generated and serves as proof of settlement.`;
     const ev = [m.eventDate ? `Event date: ${fmtEventDate(m.eventDate)}` : '', m.eventType ? `Event type: ${m.eventType}` : '', m.guests ? `Expected guests: ${m.guests}` : ''].filter(Boolean).join('\n');
     return `MAINTOWN REALTY - EVENT CENTER BOOKING CONFIRMATION\n=====================================\nStatus: Confirmed - payment received\nConfirmation date: ${m.dateSigned}\n\nVenue: ${m.listingTitle}\nVenue address: ${m.propertyAddress || 'See listing'}\nAmount paid: ${m.rentLabel}\n${ev}\n\nClient: ${m.tenantName}\n${m.hostLabel}: ${m.hostName}\n\n-------------------------------------\nVENUE RULES & BOOKING TERMS\n-------------------------------------\n${clauses}\n\n=====================================\nThis is an instant booking. No signature is required: the client accepted these terms at checkout. Permanently available in the Post-Lease Hub and this chat thread.`;
   }
+  // A drawn signature becomes an image marker in the PDF; a typed one stays as a script-style name.
+  function sigMark(sig, key, name) {
+    return (sig && sig.mode === 'draw' && sig.data) ? `~SIGIMG~${key}~${name}` : `~SIG~${name}`;
+  }
   function buildLeaseAgreementText(m) {
     if (agreementKind(m) === 'event') return buildEventConfirmationText(m);
     if (agreementKind(m) === 'shortlet') return buildBookingConfirmationText(m);
@@ -26705,11 +26814,11 @@ ${clauses}
 =====================================
 SIGNATURES
 
-~SIG~${m.tenantName}
+${sigMark(m.tenantSignature, 'tenant', m.tenantName)}
 ${lab.tenant} - digitally signed on ${m.dateSigned}
 Address: ${m.tenantAddress || 'On file with MainTown Realty'}
 
-~SIG~${m.signatoryName || m.hostName}
+${sigMark(m.landlordSignature, 'host', m.signatoryName || m.hostName)}
 ${m.signatoryName ? 'CEO, for and on behalf of ' + m.hostName : m.hostLabel} - countersigned on ${m.dateSigned}
 Address: ${m.hostAddress || 'On file with MainTown Realty'}
 
@@ -26775,7 +26884,15 @@ available in the Post-Lease Hub and this chat thread.`
   // Builds a REAL PDF file (text, A4, multi-page) entirely in the browser, so
   // it opens in any PDF reader and works fully offline. The old code saved
   // plain text with a .pdf name, which PDF readers reject as corrupt.
-  function buildTextPdfBlob(title, bodyText) {
+  // Official MainTown logo (same image as the website header) for every generated PDF.
+  const MT_LOGO_JPEG_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCADAAMADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD9U6TpyaXpXwH/AMFDf+ChkXwXgu/gz8GNSin8dTp5eqapGQ6aGjD7i9muSD9Iwcn5sAAHuf7Tv7dHwQ/Zgik0rxJqkmt+LDGrw+HNLZXuQGGVadj8luh4OXO4ggqrCvzN+Mf/AAVZ/aa+IlxLb+Cr+w+H+ksSEh0mFZrsrnjfdTAnPvGsf0r471LVdT1y/uNX1nULi+vryVp7i5uJWklmkY5Z3diSzE8kk5qtVqIHUeLPin8TPHk81z42+IPiTXpJxiRtS1Se43DO7BDsRjPOOma5eiiqAKKKKACiiigAooooAKKKKACiiigAooooAK6jwn8U/iZ4DnhufBPxB8SaDJAMRtpuqT2+0Z3YARgMZ5x0zXL0UAfZ3we/4Ks/tM/Dq4itvGt9YfEDSVOHh1aEQ3YXPOy6hAOfeRZK/TL9mP8Abn+CH7T8Uel+G9UfRPFgjZ5vDmqMqXRCjLNAw+S4QcnKfMACWVRX8/8AVrS9V1PRNRttX0bULmxvrOVZ7e5tpWjlhkU5V0dSCrA8gg5qXED+n3ryKWvgX/gnt/wUKg+MsNl8GPjNqUcPjqFPL0vVJMImuIozsfoFugAfaQDI+bIP311qAPnX9ur9pyP9mD4H33iTSZYj4t1tzpfhyF1DgXTLlrhlPVIUy/IILeWp+/X4Earquoa7qd1rOr3s95fXsz3FzczyF5JpXYs7ux5LEkkk9Sa+x/8Agqx8Ybj4i/tM3Pgq2uWbSfAFpHpMKAnYbuRVmuZB77mSM/8AXEV8Y1cUAUUUVQBRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFAFnTNS1HRdStNY0i+nsr6xmS4triBykkMqMGR0YcqwIBBHcV++37C37Tkf7T3wQsfEmrSxDxZojjS/EcKKEBulUFbhVHRJkw/AADeYo+5X4AV9nf8Ep/jDcfDr9pm18F3NyyaT4/tJNJmQk7Bdxq01q5HruV4x/12NQwPlr4qeLJ/HnxM8V+Nrm4E8uva1e6i0ikkN5s7uCN3OMMMZ5xXLUUVYBRRRQAUUUUAFFFFABRRRQAUlFewfCn4VrKYfFPiW2yFxJZWzqCG5zvcHqOOF79T059nJMjxWfYpYXCrXq+iXdm+Hw9TFVFTpr/gHkFFevfFP4WCIS+JvDcLFMtLeWiDOwd5I19PVe3X6eQA5ozzIsZw/i5YTGRs1s+jXdBiMPUwtR06i/4ItFFFeMYBRRRQAUUUUAFFFFABXU/CvxZP4D+JnhTxtbXAgl0HWrLUVkYkBfKnRyTt5xgHOOcVy1FABRRRQAUUUUAFFFFABRUlxa3VnM1ve27wTLjdG6kEZGR1+tR07WAKT6UvavXPhX8L/NeLxN4igJhBD2drIvEvpI4/u+i9+p4HPsZHkeKz7FLC4Va9X0S7s3w+HqYqoqdNer7CfC34Xyu0XiLxLaYXiS0tn6E9pHHceg79enX2kHJOTzTFAAwoAArnfHPjrS/A+mm4uHWS+mBW1g7s395v8AYx+fHFf0xlmWZZwNlrlOSSWspPdv+tkfX0KFHLKNlt1fc6bODwcEV438VfhaEWbxP4btwkK/vLu0jH3SfvSRr6eqjp1Fdz4F8c6b40sRNGVhvo1AuLcH5t3qo/u/4GurC45DYrTH5ZlnHOWKUZJpq8ZLeL/rdDq0qOZUbdOj7Hxz9aWvXPir8LDGZPEnhy3+TJku7WMfKg7ug7D1Hb6dPIgc1/Mee5HisgxksJilts+jXdHx+Iw1TC1HTmvR9xaKKkt7a6vJlgtLd5pGzhUBJ4Geg9ga8e1zAjooopAFFFFABRRRQAUUUUAFFFFABRRRVw+JDW59DeK/h7p/jbw3aXASOLVo7WIQXBHynCD5XHcH9PfpXgmp6bfaNfSabqNuYbiE7XQ9Qf6j0PQ19WaIM6NZf9cI/wD0EVz3jv4fWXjGxLpiLUIB+4nI42/3HP8Ac4/Cv33irgClmmBp4/L48tXlTaW0tF/5MfSYzLfrEFWp7227nB/Cr4XtfNF4k8RW/wDog+e2t3GPNPZmH930Hf6dfayoACqAABgAdq8x8BeOrq1vx4K8Zu1vqEB8qGeX+MgABGP/AKC3Q9M11HjXxxpvgvTTLcFJ72Ybba2PHmHuxPUJj8TXs8H4nIslyWWIpS5XH+I5fFzdmvySOjBOhhMPdP173GeOfHWneCtN8+YedeTZ+y24OC7D+M/7Az+JI4r5z1rWtS8Q6nNq2q3JmuJzlieg9gOw9B2puva1qXiLUpdW1a5aa5mJJJ6KvZVHZR2FUl5r8Z4u4uxHEuIu9KK+GP6vz/I8LG42WJlf7PQu6Nq2oaBfx6npdw0NxEcqw6Ed1Ydwe4r6N8CePdP8ZWAdcRXkQAnt88r/ALSD+5/nFfM1XdI1e/0LUItU0y4aG5hOVYHgjupHcHuKXCPFuI4axN1d0X8Uf1Xn+ZOCxssHO61T6H1q6q4KsMg8c14p8UvhfLZCfxL4ctS1sn7y7tY/+WefvSIPTjkdvp09F8EeP9O8Y6V9oQiO7twPtFuTll9WUd09Pxrm/iL8RLqCceDvCSvPq1y3lTPCciEEEFQf7+Ccn+EH16ftHF+KyLPsjWLrSTbX7trWXM+iX5pn0WPnQxOHu3vt3v5Hh2nWF5q15HYWFu008zbY41GSxP8AT1Pb+Xv/AIO+Hdp4J8P3tzcNHcapNaS/aJOoUFG+RfRR+uParPw/8AWfhG08+cLNqc4xNOB9xf8AnmnoP5/TFdTqikaPf+9tL/6Aa8HhPgGGXYCeY5lD97yvlX8qt+f5HJgcr9hCVapvbbsfItFFFfg0/iZ829woooqBBRRRQAUUUUAFFFFABRRRVw+JDW59daF/yBrP/rhH/wCgirwGBVDQjjRrL/rhH/6CKtXN3b2iJJcSrGskixBmOBubOPzPH1Ir+0sHUhTwNKc2klGOr9EffUdKMZeRy3j7wLY+MLBTGiW+oWy4t7gDAx/dkP8Ad/l+NfPHieHX7fV5LTxNNcPfQBYm85i5CgYXDHqMdD0PXvX1j5m7tXLfEDwHYeNtOKsBFqMQItrkjJ9kc/3evPY/kfzvjrgf+2aUsZl/u1ErtdJ2/wDbvPqeVmGX+2XtKe/5nzGetOWp9V03UNE1CbTNTtmhnhbBB6Eeo9R79+KgXvX84Vac6UnCas1pY+XlF7CUUVZ03Tb/AFe/g0zTbV57idwiogyfrVU4SqSUIK7eyEld6E+gtrY1OKPw9LcJey5jQW7YcgjB/DB/rX0F4B+H1p4QtRe3WZ9Wm/10+fudyi5zxzye/f0pPh78PLDwbaiabbPqEygTTLwFX/nmnov8+O3Fdi2WPJr+iOB+BP7MjHH5or1N4x6R83/e/I+qy/AexXtKm/bsKTmodTAOj6hn/n2k/wDQDRb3lrdmVbacSGCQxSbeiuOoz3PNLqX/ACB9Q/69pP8A0A1+lY6pGrgakoO65Zbeh60mnRlLyPkGikHSlr+K5v3mfn73CiiipEFFFFABRRRQAUUUUAFFFFXD4kNbn1vouTo9j/1wj/8AQRXL/GRzH8Pr1gxB8+3wR6766rQiBo1ln/nhH/6CK5D44lx8PLnYSM3MGcem6v6u4gbhwvUf/TpfkfaYmXLgJehz/wAMPinHfeX4e8TXAS5ACWt05/1vojn+92DHr0NesI+evQ18crkNwcEd69q+GHxTimWPw94luAsxAjtbqQ/6z0jc+vYE9ehr894D4+5eXLc2nptGT/J/ozy8rzTktQrv0f6M7bx74A07xpYE7Vi1CAf6NcEZ2/7LeqfyNfN+raRqOgahLperWzQXUJw6HpjsQe4POD0xX1wtcp498Baf4x0/BAhv4QTbXAHKt/c/3T+hHWvoOOOBoZ1B47AJKqlqtlP/AIPn1OzMctVf95S3/M+c9K0q+1q+j03TYDNczHbHGOpP9AO56AV9E+Avh5YeDbEFwJdRkGLibbjn+6p7r+po8BeALDwdp6niW/nUfaLjHJ/2FP8Ad/U119RwLwJDJorH5gk6r1Se0f8A7YnLct9h+8q/F+QwDFeYfFD4pR6Q0nh3w3Okt3wtxdLyIfVUP97/AGu31qL4o/FRtO8zw74buQLrmO7uU5EfqiHuexPbkCvEgSxLMSSeST3rxuPvEDkvluUz12lNfkv8zDNM05L0KD9X+iPoL4Ksz+Cg7sSxvJySTyeRXcal/wAgi/8A+vaT/wBANcN8E/8AkSF/6+5v5iu51L/kD6h/17Sf+gmvv+Hm3wrSb/59P8j08NL/AGFf4T5DyfSlpBS1/J83eTPh7ahRRRUjCiiigAooooAKKKKACiiirh8SGtz610M/8Seyx/zwj/8AQRXKfG0sPh7d7Sebm3Bx6bq6vRP+QNZf9cI//QRXKfG1mX4e3WCRm5twfcbq/q3iPXhep/16/wDbT7PEK+Al6HzrQCQcg8jkUUV/KCbVj4s9j+FvxUDNH4f8TTYZsR217I3U/wAMch/QMfYH1r2KvjnnOQa9h+FfxUceV4a8TXJYcR2V1Ifu+kcjenox6dD2r9q4C4/9jy5bms/d2jJ9PJ+XZ9D6DK809nahiH6P9Gey15L8UPiqlr5nh7wtdhp8GO6uk/5Z56oh9exI6dBTPif8V44Vl8O+GLjdJkxXl3Gfu/3o42/mw/DvXjNXx54hc6eW5RPTaU118l/mPM8z5r0KD9X+iIyWYkkk5OetOoor8RS5tWfPp3PoL4H/APIkD/r7m/nXc6t/yB7/AP69pf8A0A1w3wP/AORIH/X3N/Ou51b/AJBF/wD9e0v/AKCa/rHh3/klaX/Xp/kfZ4T3cCv8J8hjpS0g6Utfye/iZ8WwooopAFFFFABRRRQAUUUUAFFFFXD4kNbn1rof/IHsv+uEf/oArk/jd/yT65/6+rf/ANCNdZon/IHsv+uEf/oIrk/jf/yT25/6+rf/ANCr+rOIfd4Xq/8AXr/20+0xErYCS8j52ooor+T5Kx8Uet/sofCLw98ePj74T+FHiq+v7PS9ennjuJ7FkWdAltLINhdWUHcgHKngn619tftTf8Ev/gf8DfgB4z+K/hnxj40vNT8OWKXNvb3t1bNBIzTRxkOFhUkYduhHb6V8Q/sreLPiT4I+PvhPxP8ACLwYni3xZZS3J07RnV2W6ZraVXyEZW+VC7cEdK+0P2nP2hv29vF3wI8X+Gfix+y1p/hjwlf2Uaapq8MFwGtIhPGQwLTsAd6oOQeDSuBd/Za/4JffA/46/ALwd8WfE/jDxlZap4is5J7mCxuLYQIyzSRjYHhYgYQdzzmvij9rH4PeHvgL+0B4s+E/hTUNQvdJ0GW3S2m1CRXnYSW0UrbiqqD80hHAHFfZf7L37RH7fPhX4C+EPDnwk/Ze0vxN4T0+zki03WJknLXkfnSMzZWdVOHZ1yAPu18Y/tVeKfiX4z+PvizxL8XvBcfhLxZfSWz6jo8aMotmFtEqfeZj80axtye/vgAHktFFFXsB9BfBP/kSF/6+5v5iu51L/kEX/wD17Sf+gGuG+Cf/ACJC/wDX3N/MV3Op/wDII1D/AK9pP/QDX9YcOv8A4xWl/wBen+R9phfdwK9D5EopB0pa/lCbvJnxbCiiipAKKKKACiup+KnhOfwH8TPFfgm5txBLoOtXunNGoIC+VO6ADdzjCjGecVy1ABRRRQAUUUU4uzTA+sNKu7SPS7NBdQkfZ4+TIoz8o6c1ynxou7eXwBcxpcQFjdQEKsm4n5u2K+etx9TQSTwSTX6jmHiZUx2WSy76ulePLe/la9rHs1M29pQdHl6dwooor8tPGPfP2EPGvhP4e/tXeAvF3jjxBZaJothcXbXV/eSbIYQ1nOq7m7ZZlUe5FfpJ+29+1d+zj4//AGVPiL4Q8GfGbwprGtalpsUdnY2uoK807i5hYqi45OFJ/CvxfpxGaTVwP2c/Ya/au/Zu8AfsofDvwd4y+NPhTR9Z0zT50u7K8vhHNCzXUzAMp6HDA/jX5uft4eNfCfxA/au8eeLfBHiCy1vRtQuLR7a+spfMhlC2UCNtbvhkYfUGvBGX3ppTPenGNwHUUUU9gPfvgpc2qeB0827gjb7XNlWcAjketdzqN7YjRtQJvoCPs0gBWRTzsOB1r5KJbHBNM+bux/Ov1HL/ABLqYHLI5d9XTtHlvfyte1j2aeb8lBUeTpbcWiiivzCerueMFFFFQAUUV1Pwr8Jz+PPiZ4U8E21uJ5de1qy05Y2Bw3mzohB284wxzjnFAH1H/wAFWvg9cfDr9pq58a21syaR4/s49WhcD5BdxgRXSA+u5Y5D/wBdhXxnX7/ft1fsxR/tP/A++8N6TFEvizRHOqeHJnYKDdKuGt2Y9EmTKckAN5bH7lfgXqul6jompXWj6vYz2d9YzPb3NvPGUkhlRiro6nkMCCCD0IqYsCrRRRVAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFfZ3/BKf4PXHxF/aatfGl1bM+k+ALOTVpnI+Q3cgMVqh99zSSD/ria+O9K0vUdb1K10fSLGe8vr6ZLe2t4Iy8k0rsFREUcliSAAOpNfvp+wt+zHH+zB8D7Hw3q0UR8Wa241TxHMjBgLplwturDqkKYTgkFvMYffqZOwH0V1r4E/4KFf8E9ofjLBe/Gf4MaZHD46hTzNU0uPCJriKMb07LdAAe0gGD82Cfvuk68GoA/mC1TStT0TUbnSNZ0+5sb6zlaC4trmJo5YZFOGR0YAqwPBBGaq1+/8A+09+wt8EP2oYZNU8S6XJoniwRqkPiPS1VLkhRhVnU/JcIOBh/mAACstfmd8Yv+CU37TXw6uJbnwVYWHxA0lSSk2kzLDdhc8b7WYg59o2kq1K4HxjRXUeLPhZ8TPAc81t42+H3iTQZIBmRdS0ue32jO3JLqBjPGema5eqAKKKKACiiigAooooAKKKKACiiigAooooAKKK6jwn8LPiZ48nhtvBPw+8Sa9JOMxrpulz3G4Z25BRSMZ4z0zQBy9WtL0rU9b1G20jRtPub6+vJVgt7a2iaSWaRjhURFBLMTwABmvsT4Pf8Epv2mfiLcRXPjWxsPh/pLHLzatKs12VzzstoSTn2kaP61+mX7Mf7DHwR/Zghj1Tw3pcmt+LDGyTeItUVXuQGGGWBR8luh5GEG4gkMzCpcrAeGf8E9f+Ce0Pwags/jP8Z9Mjm8dTJ5ml6XJh00NGH337NckH6Rg4HzZI+++lJ04FLUAf/9k=';
+  let mtLogoBytes = null;
+  function mtLogoPdfBytes() {
+    if (!mtLogoBytes) { const bin = atob(MT_LOGO_JPEG_B64); mtLogoBytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) mtLogoBytes[i] = bin.charCodeAt(i); }
+    return mtLogoBytes;
+  }
+  function buildTextPdfBlob(title, bodyText, images) {
+    images = images || {};
     const ascii = (t) => String(t == null ? '' : t)
       .replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"')
       .replace(/[\u2013\u2014\u2212]/g, '-').replace(/\u2026/g, '...')
@@ -26795,14 +26912,24 @@ available in the Post-Lease Hub and this chat thread.`
     };
     const lines = [];
     ascii(bodyText).split('\n').forEach(raw => {
+      if (raw.indexOf('~SIGIMG~') === 0) { lines.push(raw.trim()); lines.push(''); lines.push(''); lines.push(''); return; }
       if (/^[=\-]{5,}$/.test(raw.trim())) { lines.push(''); return; }
       if (!raw.trim()) { lines.push(''); return; }
       wrap(raw).forEach(l => lines.push(l));
     });
     const perPage = Math.floor((H - 2 * M - 30 - 50) / LEAD);
     const pages = [];
-    for (let i = 0; i < lines.length; i += perPage) pages.push(lines.slice(i, i + perPage));
+    { let cur = [];
+      lines.forEach(l => {
+        if (l.indexOf('~SIGIMG~') === 0 && cur.length > perPage - 5) { pages.push(cur); cur = []; }
+        if (cur.length >= perPage) { pages.push(cur); cur = []; }
+        cur.push(l);
+      });
+      if (cur.length) pages.push(cur); }
     if (!pages.length) pages.push(['']);
+    const imgKeys = Object.keys(images).filter(k => images[k]);
+    const imgBase = 6 + pages.length * 2;
+    const logoObj = imgBase + imgKeys.length;
 
     const objs = [];
     objs[1] = '<< /Type /Catalog /Pages 2 0 R >>';
@@ -26813,8 +26940,8 @@ available in the Post-Lease Hub and this chat thread.`
     pages.forEach((pg, idx) => {
       const pageNo = 6 + idx * 2, contentNo = pageNo + 1;
       kids.push(`${pageNo} 0 R`);
-      // MainTown logo (purple tile with a white M) + wordmark on every page
-      let c = `0.576 0.2 0.918 rg ${M} ${H - M - 30} 34 34 re f\n1 1 1 RG 3 w 1 J 1 j ${M + 8} ${H - M - 22} m ${M + 8} ${H - M - 2} l ${M + 17} ${H - M - 14} l ${M + 26} ${H - M - 2} l ${M + 26} ${H - M - 22} l S\n`;
+      // Official MainTown logo image + wordmark on every page
+      let c = `q 34 0 0 34 ${M} ${H - M - 30} cm /ImLogo Do Q\n`;
       c += `BT /F2 16 Tf 0.1 0.1 0.2 rg 1 0 0 1 ${M + 44} ${H - M - 16} Tm (MainTown Realty) Tj ET\n0 0 0 rg\nBT\n`;
       let y = H - M - 56;
       if (idx === 0) {
@@ -26828,34 +26955,84 @@ available in the Post-Lease Hub and this chat thread.`
         y -= 9;
       }
       c += `/F1 ${SIZE} Tf\n`;
+      const imgDraws = [];
       pg.forEach(l => {
-        if (l.indexOf('~SIG~') === 0) { c += `/F3 18 Tf 1 0 0 1 ${M} ${y - 4} Tm (${esc(l.slice(5))}) Tj /F1 ${SIZE} Tf\n`; y -= LEAD + 8; }
+        if (l.indexOf('~SIGIMG~') === 0) {
+          const parts = l.slice(8).split('~'); const key = parts[0], nm = parts.slice(1).join('~');
+          if (images[key]) { imgDraws.push({ key, y, nm }); y -= LEAD; }
+          else { c += `/F3 18 Tf 1 0 0 1 ${M} ${y - 4} Tm (${esc(nm)}) Tj /F1 ${SIZE} Tf\n`; y -= LEAD + 8; }
+        }
+        else if (l.indexOf('~SIG~') === 0) { c += `/F3 18 Tf 1 0 0 1 ${M} ${y - 4} Tm (${esc(l.slice(5))}) Tj /F1 ${SIZE} Tf\n`; y -= LEAD + 8; }
         else { c += `1 0 0 1 ${M} ${y} Tm (${esc(l)}) Tj\n`; y -= LEAD; }
       });
       c += 'ET\n';
+      imgDraws.forEach(d => {
+        const im = images[d.key]; const maxH = 40, maxW = 170; let ih = maxH, iw = ih * im.w / im.h; if (iw > maxW) { iw = maxW; ih = iw * im.h / im.w; }
+        c += `q ${iw.toFixed(1)} 0 0 ${ih.toFixed(1)} ${M} ${(d.y - 28).toFixed(1)} cm /Im${imgKeys.indexOf(d.key)} Do Q\n`;
+        c += `BT /F2 ${SIZE} Tf 0.1 0.1 0.2 rg 1 0 0 1 ${M} ${(d.y - 42).toFixed(1)} Tm (${esc(d.nm)}) Tj ET\n0 0 0 rg\n`;
+      });
       c += `BT /F1 8 Tf 1 0 0 1 ${M} 28 Tm (MainTown Realty - Page ${idx + 1} of ${pages.length}) Tj ET\n`;
-      objs[pageNo] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents ${contentNo} 0 R >>`;
+      objs[pageNo] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> /XObject << ${imgKeys.map((k, n) => `/Im${n} ${imgBase + n} 0 R`).join(' ')} /ImLogo ${logoObj} 0 R >> >> /Contents ${contentNo} 0 R >>`;
       objs[contentNo] = `<< /Length ${c.length} >>\nstream\n${c}endstream`;
     });
     objs[2] = `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${pages.length} >>`;
+    imgKeys.forEach((k, n) => { const im = images[k]; objs[imgBase + n] = { dict: `<< /Type /XObject /Subtype /Image /Width ${im.w} /Height ${im.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${im.bytes.length} >>`, bin: im.bytes }; });
 
-    let pdf = '%PDF-1.4\n';
+    { const lb = mtLogoPdfBytes(); objs[logoObj] = { dict: `<< /Type /XObject /Subtype /Image /Width 192 /Height 192 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${lb.length} >>`, bin: lb }; }
+    // Build the file as bytes so embedded JPEG signature images stay intact.
+    const enc = (t) => { const u = new Uint8Array(t.length); for (let i = 0; i < t.length; i++) u[i] = t.charCodeAt(i) & 255; return u; };
+    const parts = []; let size = 0;
+    const put = (u) => { parts.push(u); size += u.length; };
+    put(enc('%PDF-1.4\n'));
     const offsets = [];
     for (let i = 1; i < objs.length; i++) {
-      offsets[i] = pdf.length;
-      pdf += `${i} 0 obj\n${objs[i]}\nendobj\n`;
+      offsets[i] = size;
+      if (objs[i] && objs[i].bin) { put(enc(`${i} 0 obj\n${objs[i].dict}\nstream\n`)); put(objs[i].bin); put(enc('\nendstream\nendobj\n')); }
+      else put(enc(`${i} 0 obj\n${objs[i]}\nendobj\n`));
     }
-    const xref = pdf.length;
-    pdf += `xref\n0 ${objs.length}\n0000000000 65535 f \n`;
-    for (let i = 1; i < objs.length; i++) pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
-    pdf += `trailer\n<< /Size ${objs.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
-    return new Blob([pdf], { type: 'application/pdf' });
+    const xref = size;
+    let tail = `xref\n0 ${objs.length}\n0000000000 65535 f \n`;
+    for (let i = 1; i < objs.length; i++) tail += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+    tail += `trailer\n<< /Size ${objs.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+    put(enc(tail));
+    return new Blob(parts, { type: 'application/pdf' });
   }
 
-  function downloadLeaseDocument(m) {
+  // Turns a drawn signature (white or purple strokes on transparent) into dark ink on white, cropped, as JPEG bytes for the PDF.
+  function mtSigImage(sig) {
+    return new Promise(res => {
+      if (!sig || sig.mode !== 'draw' || !/^data:image\//.test(sig.data || '')) return res(null);
+      const im = new Image();
+      im.onload = () => { try {
+        const w = im.naturalWidth, h = im.naturalHeight; if (!w || !h) return res(null);
+        const c = document.createElement('canvas'); c.width = w; c.height = h; const cx = c.getContext('2d'); cx.drawImage(im, 0, 0);
+        const px = cx.getImageData(0, 0, w, h).data; let x0 = w, y0 = h, x1 = -1, y1 = -1;
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { if (px[(y * w + x) * 4 + 3] > 16) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } }
+        if (x1 < 0) return res(null);
+        const pad = 6; x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad); x1 = Math.min(w - 1, x1 + pad); y1 = Math.min(h - 1, y1 + pad);
+        const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+        const id = cx.getImageData(x0, y0, cw, ch);
+        for (let i = 0; i < id.data.length; i += 4) { id.data[i] = 20; id.data[i + 1] = 24; id.data[i + 2] = 120; }
+        const t = document.createElement('canvas'); t.width = cw; t.height = ch; t.getContext('2d').putImageData(id, 0, 0);
+        const o = document.createElement('canvas'); o.width = cw; o.height = ch; const ox = o.getContext('2d');
+        ox.fillStyle = '#ffffff'; ox.fillRect(0, 0, cw, ch); ox.drawImage(t, 0, 0);
+        const bin = atob(o.toDataURL('image/jpeg', 0.92).split(',')[1]); const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        res({ bytes, w: cw, h: ch });
+      } catch (e) { res(null); } };
+      im.onerror = () => res(null);
+      im.src = sig.data;
+    });
+  }
+  async function downloadLeaseDocument(m) {
+    const images = {};
+    try {
+      const [ti, hi] = await Promise.all([mtSigImage(m.tenantSignature), mtSigImage(m.landlordSignature)]);
+      if (ti) images.tenant = ti; if (hi) images.host = hi;
+    } catch (e) {}
     const fullText = buildLeaseAgreementText(m);
     const firstBreak = fullText.indexOf('\n');
-    const blob = buildTextPdfBlob(fullText.slice(0, firstBreak), fullText.slice(firstBreak + 1));
+    const blob = buildTextPdfBlob(fullText.slice(0, firstBreak), fullText.slice(firstBreak + 1), images);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -30637,6 +30814,7 @@ available in the Post-Lease Hub and this chat thread.`
         const us = (appState && appState.users) || {}, ag = entry.agentId ? (us[entry.agentId] || {}) : {}, ow = owner || {};
         out.push({
           kind: 'meta',
+          owner_agent: entry.ownerAgent ? { declared: true, account_name: ow.name || null, kyc_name: ow.legalName || null, phone: ow.phone || null, email: ow.email || null } : null,
           listed_by: entry.agentName ? { role: 'agent', name: entry.agentName, id: entry.agentId || null, phone: ag.phone || null, email: ag.email || null } : { role: 'landlord', name: null },
           landlord: { name: ow.legalName || ow.name || entry.landlordName || null, id: entry.ownerId || null, phone: ow.phone || entry.landlordPhone || null, email: ow.email || entry.landlordEmail || null },
           landlord_approved_at: new Date().toISOString(), address: entry.address || null,
@@ -30648,7 +30826,7 @@ available in the Post-Lease Hub and this chat thread.`
       await insertRow('legal_reviews', {
         event_key: key, listing_ref: String((entry.listingData && RemoteFeed.refOf) ? RemoteFeed.refOf(entry.listingData) : entry.id), listing_title: entry.title || null, listing_type: entry.type || null,
         owner_name: (owner && (owner.legalName || owner.name)) || null, submitted_by_id: String(entry.ownerId || ''),
-        submitted_by_name: (owner && owner.name) || null, submitted_by_role: 'landlord', agent_name: entry.agentName || null,
+        submitted_by_name: (owner && owner.name) || null, submitted_by_role: entry.ownerAgent ? 'agent' : 'landlord', agent_name: entry.agentName || null,
         attempt, documents: out
       });
       entry.legalAttempts = attempt;
@@ -33837,6 +34015,8 @@ available in the Post-Lease Hub and this chat thread.`
     const signerName = signer && signer.name && signer.name.trim().toLowerCase() !== coName.trim().toLowerCase() && !/^(landlord|agent|tenant|ceo|admin)$/i.test(signer.name.trim()) ? signer.name.trim() : '';
     const info = enterprisePartyInfo((typeof listings !== 'undefined' ? listings : []).find(l => String(l.id) === String(d.listingId))) || {};
     downloadLeaseDocument(Object.assign({}, rec, {
+      tenantSignature: (snap.tenantSignature && snap.tenantSignature.mode === 'draw') ? snap.tenantSignature : rec.tenantSignature,
+      landlordSignature: (d.landlordSignature && d.landlordSignature.mode === 'draw') ? d.landlordSignature : rec.landlordSignature,
       signatoryName: signerName || rec.signatoryName || info.ceoName || '',
       hostAddress: info.companyAddress || rec.hostAddress || ''
     }));
