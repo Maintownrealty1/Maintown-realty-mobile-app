@@ -6244,7 +6244,7 @@
       <div class="stage-dot"></div>
       <div>
         <p class="stage-title">Stage 3 — Legal Escalation &amp; Recovery (Day 8+)</p>
-        <p class="stage-sub">Case file, transaction history, and communications are transferred to MainTown Legal Counsel (Tiwalola Odesola). Formal Demand for Payment is issued under Lagos State tenancy regulations. If a Caution Deposit was paid, the Landlord may apply it toward the unpaid rent.</p>
+        <p class="stage-sub">Case file, transaction history, and communications are transferred to MainTown Legal Counsel. Formal Demand for Payment is issued under Lagos State tenancy regulations. If a Caution Deposit was paid, the Landlord may apply it toward the unpaid rent.</p>
       </div>
     </div>
   </div>
@@ -19302,6 +19302,18 @@ This voucher is auto-generated and serves as proof of settlement.`;
     // scheduleShortletAutoDebit) — same mechanism as before, just entered
     // through the new checkout flow with dates, breakdown, clauses and
     // agreement sign-off captured up front.
+    if (checkoutListing && checkoutListing.type === 'event' && checkoutEvent && !checkoutEvent._slotOk && mtSbUid()) {
+      // Ask the server whether another phone already holds this date (or overlapping hours) before any money moves.
+      const ev0 = checkoutEvent, l0 = checkoutListing;
+      checkoutAuthSubmitting = false;
+      mtEntRpc('event_slot_taken', { p_listing: String(l0.id), p_date: ev0.eventDate, p_start: Number.isFinite(Number(ev0.startH)) && ev0.hours ? Number(ev0.startH) : null, p_end: Number.isFinite(Number(ev0.endH)) && ev0.hours ? Number(ev0.endH) : null })
+        .then(out => {
+          if (out && out.data === true) { showToast('Someone has just booked this date. Please choose another date.'); return; }
+          ev0._slotOk = true; approveCheckoutPayment();
+        })
+        .catch(() => { ev0._slotOk = true; approveCheckoutPayment(); });   // server unreachable: fall back to this phone's own check
+      return;
+    }
     if (checkoutListing && checkoutListing.type === 'event') {
       // Event centers stay on the feed: availability is decided by the event date, never by a RENTED flag.
       if (!finalizeEventCheckout()) { checkoutAuthSubmitting = false; return; }
@@ -20171,6 +20183,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
   // without finishing verification.
 
   document.getElementById('tv-submit-btn').addEventListener('click', async () => {
+    if (mtKycGuard()) return;
     const title = document.getElementById('tv-title').value.trim();
     const address = document.getElementById('tv-address').value.trim();
     const cityId = document.getElementById('tv-city').value;
@@ -21559,6 +21572,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
     document.getElementById('s5-self-wrap').style.display = mode === 'self' ? 'block' : 'none';
     if (mode === 'existing') populateExistingLandlordSelect();
     if (mode === 'self' && prev !== 'self') renderAgDocOptions();
+    try { mgApplyOwnerUi(); } catch (e) {}
   }
   document.getElementById('s5-landlord-mode-existing').addEventListener('click', () => setLandlordMode('existing'));
   document.getElementById('s5-landlord-mode-new').addEventListener('click', () => setLandlordMode('new'));
@@ -21586,6 +21600,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
 
   document.getElementById('s5-listing-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (mtKycGuard()) return;
     const title = document.getElementById('s5-listing-title').value.trim();
     const address = document.getElementById('s5-listing-address').value.trim();
     const cityId = document.getElementById('s5-listing-city').value;
@@ -21737,7 +21752,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
         selfLegalKey = await LegalBridge.submitPropertyDocs({ id: newId, title, type, ownerId: getCurrentUserId(), agentId: getCurrentUserId(), agentName: null, ownerAgent: true, address: composeListingLocation(address, cityId, areaId), listingData: { id: newId, photoKeys: s5PendingPhotoKeys.slice(), videoKey: s5PendingVideoKey } }, selfDocs, landlordUser);
       } catch (err) {
         console.warn('[MainTown] legal submit failed', err);
-        showToast(err && err.userMessage ? err.userMessage : 'We could not send your documents. Check your connection and try again.');
+        showToast(err && err.userMessage ? err.userMessage : 'We could not send your documents (' + String((err && err.message) || err || 'unknown').slice(0, 90) + '). Please try again.');
         return;
       }
     }
@@ -30829,7 +30844,7 @@ available in the Post-Lease Hub and this chat thread.`
       await insertRow('legal_reviews', {
         event_key: key, listing_ref: String((entry.listingData && entry.listingData.prototypeRef) || ((entry.listingData && RemoteFeed.refOf) ? RemoteFeed.refOf(entry.listingData) : entry.id)), listing_title: entry.title || null, listing_type: entry.type || null,
         owner_name: (owner && (owner.legalName || owner.name)) || null, submitted_by_id: String(entry.ownerId || ''),
-        submitted_by_name: (owner && owner.name) || null, submitted_by_role: entry.ownerAgent ? 'agent' : (entry.companyOwned ? 'company' : 'landlord'), agent_name: entry.agentName || null,
+        submitted_by_name: (owner && owner.name) || null, submitted_by_role: 'landlord',   // keep the value the table already accepts; owner-agent / company-owned are marked in the meta record agent_name: entry.agentName || null,
         attempt, documents: out
       });
       entry.legalAttempts = attempt;
@@ -31740,6 +31755,7 @@ available in the Post-Lease Hub and this chat thread.`
   let wdBusy = false;
   document.getElementById('wd-confirm-btn').addEventListener('click', async () => {
     if (wdBusy) return;
+    if (mtKycGuard()) return;
     const uid = walletTargetUserId();
     const amt = parseFloat(document.getElementById('wd-amount').value);
     if (!(amt > 0)) { showToast('Enter a valid amount to withdraw'); return; }
@@ -32108,9 +32124,26 @@ available in the Post-Lease Hub and this chat thread.`
           sent[key] = { h: h, at: pl.updatedAt }; dirty = true;
         } catch (e) {}
       }
+      for (const b of (eventBookings || [])) {
+        const l = (typeof listings !== 'undefined' ? listings : []).find(x => String(x.id) === String(b.listingId));
+        const hostIds = [l && l.ownerId, l && l.agentId].filter(Boolean);
+        const pl = { id: String(b.id), listingId: String(b.listingId == null ? '' : b.listingId), listingTitle: b.listingTitle || '', location: b.location || '', guest: b.guestName || 'Guest',
+          tenantUid: mtMapId(b.tenantId), hostUids: hostIds.map(mtMapId), eventDate: b.eventDate, eventType: b.eventType || '', guests: b.guests,
+          startH: b.hours ? b.startH : null, endH: b.hours ? b.endH : null, startTime: b.startTime || '', endTime: b.endTime || '', hours: !!b.hours, bookingRef: b.bookingRef || '',
+          hireFee: b.hireFee || 0, serviceCharge: b.serviceCharge || 0, total: b.total || 0, status: b.status, bookedAt: b.bookedAt || null };
+        if (pl.tenantUid !== me && !pl.hostUids.includes(me) && String(b.tenantId) !== String(localMe)) continue;
+        const h = JSON.stringify(pl); const key = 'eventbooking:' + pl.id;
+        if (sent[key] && sent[key].h === h) continue;
+        pl.updatedAt = Date.now();
+        try {
+          await mtEntRpc('app_record_put', { p_kind: 'eventbooking', p_key: key, p_payload: pl, p_parties: [pl.tenantUid].concat(pl.hostUids) });
+          sent[key] = { h: h, at: pl.updatedAt }; dirty = true;
+        } catch (e) {}
+      }
       if (dirty) mtSaveSent(sent);
     } catch (e) {} finally { mtBkBusy = false; }
   }
+  { const __se = saveEventBookings; saveEventBookings = function () { const r = __se.apply(this, arguments); setTimeout(mtPushBookings, 300); return r; }; }
   { const __sv = saveShortletBookings; saveShortletBookings = function () { const r = __sv.apply(this, arguments); setTimeout(mtPushBookings, 300); return r; }; }
   function mtHandoverPayload(h) {
     if (!h || h.docId || !h.sellerId) return null;
@@ -32233,12 +32266,24 @@ available in the Post-Lease Hub and this chat thread.`
       const out = await mtEntRpc('app_records_pull', { p_since: localStorage.getItem('mtr_rec_since') || null });
       const rows = out.data; if (!Array.isArray(rows) || !rows.length) return;
       const localMe = getCurrentUserId(); if (!localMe) return;
-      const sent = mtSentMap(); let changed = false, latest = null;
+      const sent = mtSentMap(); let changed = false, latest = null, evChanged = false;
       rows.forEach(r => {
         if (!latest || r.updated_at > latest) latest = r.updated_at;
         if (!r.payload) return;
         if (r.kind === 'asset') { try { if (mtApplyAsset(r.payload, me, localMe, sent, r.key, r)) changed = true; } catch (e) {} return; }
         if (r.kind === 'handover') { try { if (mtApplyHandover(r.payload, me, localMe, sent, r.key, r)) changed = true; } catch (e) {} return; }
+        if (r.kind === 'eventbooking') {
+          const p = r.payload; let eb = eventBookings.find(x => String(x.id) === String(p.id));
+          if (!eb) {   // a booking made on another phone: the venue owner (and the website) now see it, and the date is blocked here too
+            eventBookings.unshift({ id: /^\d+$/.test(p.id) ? Number(p.id) : p.id, listingId: p.listingId, listingTitle: p.listingTitle, location: p.location, tenantId: p.tenantUid === me ? localMe : p.tenantUid,
+              eventDate: p.eventDate, eventType: p.eventType, guests: p.guests, startH: p.startH, endH: p.endH, startTime: p.startTime, endTime: p.endTime, hours: p.hours, bookingRef: p.bookingRef,
+              guestName: p.guest, hireFee: p.hireFee, serviceCharge: p.serviceCharge, total: p.total, status: p.status, bookedAt: p.bookedAt || Date.now(), heldPayout: 0, heldTxnIds: [], fromServer: true });
+            changed = true; evChanged = true;
+            try { if (p.tenantUid !== me) pushPlatformNotification(currentUserRole || 'landlord', 'booking', 'New event booking', (p.guest || 'A guest') + ' booked ' + (p.listingTitle || 'your venue') + ' for ' + (p.eventDate || '') + '.', null, 'event', null, localMe); } catch (e) {}
+          } else if (eb.fromServer && p.status && eb.status !== p.status) { eb.status = p.status; changed = true; evChanged = true; }
+          sent[key] = { h: '', at: Date.parse(r.updated_at) || Date.now() };
+          return;
+        }
         if (r.kind !== 'booking') return;
         const p = r.payload; const key = r.key;
         let b = shortletBookings.find(x => String(x.id) === String(p.id));
@@ -32271,6 +32316,7 @@ available in the Post-Lease Hub and this chat thread.`
       if (latest) { try { localStorage.setItem('mtr_rec_since', latest); } catch (e) {} }
       if (changed) {
         try { localStorage.setItem('mtr_shortlet_bookings', JSON.stringify(shortletBookings)); } catch (e) {}
+        if (evChanged) { try { localStorage.setItem('mtr_event_bookings', JSON.stringify(eventBookings)); } catch (e) {} }
         try { window.dispatchEvent(new Event('maintown_state_updated')); } catch (e) {}
         try { shortletBookings.forEach(b => { if (b.fromServer) mtEnsureStayThread(b); }); } catch (e) {}
       }
@@ -32285,6 +32331,21 @@ available in the Post-Lease Hub and this chat thread.`
     try { await mtEntRpc('save_my_payout_account', { p_bank: bank, p_number: acct, p_name: name || null }); try { localStorage.removeItem('mtr_payout_pending_' + uid); } catch (e) {} }
     catch (e) { try { localStorage.setItem('mtr_payout_pending_' + uid, JSON.stringify({ bank: bank, acct: acct, name: name || null })); } catch (x) {} }
   }
+  // ---- Verification block: Legal marked this person's KYC "failed", so listing and payouts are paused ----
+  function mtKycBlock() { try { return JSON.parse(localStorage.getItem('mtr_kyc_block_' + (mtSbUid() || '')) || 'null'); } catch (e) { return null; } }
+  function mtKycGuard() {
+    const b = mtKycBlock(); if (!b || !b.blocked) return false;
+    showToast('Your identity verification was not approved' + (b.reason ? ' (' + String(b.reason).slice(0, 80) + ')' : '') + '. Listing and payouts are paused. Please message MainTown Legal in the chat.');
+    return true;
+  }
+  async function mtPullKycBlock() {
+    try {
+      const uid = mtSbUid(); if (!uid) return;
+      const out = await mtEntRpc('get_my_profile_card'); const c = out && out.data; if (!c) return;
+      localStorage.setItem('mtr_kyc_block_' + uid, JSON.stringify({ blocked: c.kyc_blocked === true, reason: c.kyc_block_reason || '' }));
+    } catch (e) {}
+  }
+  setInterval(mtPullKycBlock, 60000); setTimeout(mtPullKycBlock, 3000);
   async function mtPullPayout() {
     try {
       const uid = mtSbUid(); if (!uid || document.hidden) return;
@@ -32329,7 +32390,7 @@ available in the Post-Lease Hub and this chat thread.`
   window.mtSyncAll = function () {
     setTimeout(mtLoginPingOnce, 2500);
     setTimeout(mtMarkOnboardedOnce, 1500);
-    [mtPullMyWebListings, mtPullAwaitingListings, () => { try { RemoteFeed.tick(); } catch (e) {} }, mtPullInspectionRequests, mtPullChat, mtPullNotifications, mtPullPhoto, mtPullEnterprise, mtPullBookings, mtPullPayout, mtPushBookings, mtPushHandover, mtPushAssets, mtPullTeam]
+    [mtPullKycBlock, mtPullMyWebListings, mtPullAwaitingListings, () => { try { RemoteFeed.tick(); } catch (e) {} }, mtPullInspectionRequests, mtPullChat, mtPullNotifications, mtPullPhoto, mtPullEnterprise, mtPullBookings, mtPullPayout, mtPushBookings, mtPushHandover, mtPushAssets, mtPullTeam]
       .forEach((f, i) => { try { setTimeout(f, 400 + i * 350); } catch (e) {} });
   };
   document.getElementById('ent-setup-logo-upload').addEventListener('click', () => document.getElementById('ent-setup-logo-file').click());
@@ -33807,6 +33868,7 @@ available in the Post-Lease Hub and this chat thread.`
   document.getElementById('ent-legal-approve-btn').addEventListener('click', async () => {
     const btn = document.getElementById('ent-legal-approve-btn');
     if (btn.disabled) return;
+    if (mtKycGuard()) return;
     const l = listings.find(x => x.id == entLegalCurrentId);
     if (!l) return;
     // The CEO vouches for the property and attaches the title documents. MainTown Legal still decides: the listing
@@ -33828,7 +33890,7 @@ available in the Post-Lease Hub and this chat thread.`
         }, docs, { name: cu.name || null, legalName: cu.legalName || null, phone: cu.phone || null, email: cu.email || null });
       } catch (err) {
         console.warn('[MainTown] legal submit failed', err);
-        showToast(err && err.userMessage ? err.userMessage : 'We could not send the documents. Check your connection and try again.');
+        showToast(err && err.userMessage ? err.userMessage : 'We could not send the documents (' + String((err && err.message) || err || 'unknown').slice(0, 90) + '). Please try again.');
         btn.disabled = false; return;
       }
     }
@@ -35846,6 +35908,9 @@ available in the Post-Lease Hub and this chat thread.`
     if (isStaff && note && btn) {
       note.textContent = client ? 'The landlord is notified to review the listing, upload the documents for this property and approve it. Your CEO then reviews the documents and publishes.' : 'Submitting sends this listing to your CEO, who uploads the title documents and approves it before it goes live.';
       btn.textContent = client ? 'Submit to Landlord for Verification' : 'Submit for CEO Review';
+    } else if (note && btn && typeof s5LandlordMode !== 'undefined' && s5LandlordMode === 'self') {
+      note.textContent = 'Submitting sends your title documents to MainTown Legal. MainTown Legal checks that the name on the title matches your verified identity, and the listing goes live once they approve it.';
+      btn.textContent = 'Submit to MainTown Legal';
     } else if (note && btn) {
       note.textContent = 'Submitting sends this listing to the Landlord/Owner for verification. They\'ll confirm their payout account, approve the listing, and upload title documents before it enters MainTown\'s legal review.';
       btn.textContent = 'Submit for Landlord Verification';
