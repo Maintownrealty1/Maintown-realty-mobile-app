@@ -12968,6 +12968,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
         agentName: l.agentName || null, ownerId: l.ownerId || null,
         ...(l.awaitingLandlord === true ? { verification: 'awaiting_landlord' } : {}),
         ...(l.ownerAgent === true ? { ownerAgent: true } : {}),
+        ...(function () { try { const cid = l.companyId || l.enterpriseId; const cu = cid && (loadAppState().users || {})[cid]; if (!cu || !cu.enterprise) return {}; return Object.assign({ companyName: cu.enterprise.companyName || '', companyCac: cu.enterprise.cacNumber || '', companyCeo: cu.legalName || cu.name || '' }, l.clientOwned ? { managedForLandlord: l.landlordName || '' } : { companyOwned: true }, l.masterTitleLinked ? { masterTitle: 'Master title linked (no individual documents)' } : {}); } catch (e) { return {}; } })(),
         companyUid: (function () { try { const c = l.companyId || l.enterpriseId; const cu = c && (loadAppState().users || {})[c]; return (cu && cu.supabaseUserId) ? String(cu.supabaseUserId) : null; } catch (e) { return null; } })(),
         staffUid: (function () { try { const sId = l.listedByStaffId || l.staffId; const su = sId && (loadAppState().users || {})[sId]; return (su && su.supabaseUserId) ? String(su.supabaseUserId) : null; } catch (e) { return null; } })(),
         ownerUid: (u && u.supabaseUserId) ? String(u.supabaseUserId) : (typeof uidOf === 'function' ? (uidOf(l.ownerId) !== l.ownerId ? uidOf(l.ownerId) : null) : null),
@@ -13020,6 +13021,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
           let video = isHttp(l.videoUrl) ? l.videoUrl : null;
           if (l.videoKey) { const vb = await MediaStore.getBlob(l.videoKey); if (vb) video = await uploadBlob(vb); }
           const row = rowFromListing(l, images, video);
+          l.prototypeRef = row.prototype_ref;
           step = 'listing insert';
           try {
             await api('/rest/v1/' + CFG.table, { method: 'POST', headers: hdr({ 'Content-Type': 'application/json', Prefer: 'return=minimal' }), body: JSON.stringify(row) });
@@ -30814,6 +30816,7 @@ available in the Post-Lease Hub and this chat thread.`
         const us = (appState && appState.users) || {}, ag = entry.agentId ? (us[entry.agentId] || {}) : {}, ow = owner || {};
         out.push({
           kind: 'meta',
+          company_owned: entry.companyOwned || null,
           owner_agent: entry.ownerAgent ? { declared: true, account_name: ow.name || null, kyc_name: ow.legalName || null, phone: ow.phone || null, email: ow.email || null } : null,
           listed_by: entry.agentName ? { role: 'agent', name: entry.agentName, id: entry.agentId || null, phone: ag.phone || null, email: ag.email || null } : { role: 'landlord', name: null },
           landlord: { name: ow.legalName || ow.name || entry.landlordName || null, id: entry.ownerId || null, phone: ow.phone || entry.landlordPhone || null, email: ow.email || entry.landlordEmail || null },
@@ -30824,9 +30827,9 @@ available in the Post-Lease Hub and this chat thread.`
       } catch (e) {}
       const attempt = (entry.legalAttempts || 0) + 1;
       await insertRow('legal_reviews', {
-        event_key: key, listing_ref: String((entry.listingData && RemoteFeed.refOf) ? RemoteFeed.refOf(entry.listingData) : entry.id), listing_title: entry.title || null, listing_type: entry.type || null,
+        event_key: key, listing_ref: String((entry.listingData && entry.listingData.prototypeRef) || ((entry.listingData && RemoteFeed.refOf) ? RemoteFeed.refOf(entry.listingData) : entry.id)), listing_title: entry.title || null, listing_type: entry.type || null,
         owner_name: (owner && (owner.legalName || owner.name)) || null, submitted_by_id: String(entry.ownerId || ''),
-        submitted_by_name: (owner && owner.name) || null, submitted_by_role: entry.ownerAgent ? 'agent' : 'landlord', agent_name: entry.agentName || null,
+        submitted_by_name: (owner && owner.name) || null, submitted_by_role: entry.ownerAgent ? 'agent' : (entry.companyOwned ? 'company' : 'landlord'), agent_name: entry.agentName || null,
         attempt, documents: out
       });
       entry.legalAttempts = attempt;
@@ -31028,7 +31031,15 @@ available in the Post-Lease Hub and this chat thread.`
           let dch = false;
           drows.forEach(r => {
             const l = direct.find(x => x.legalReviewKey === r.event_key); if (!l || r.status !== 'declined') return;
-            l.workflowStatus = 'DOCS_DECLINED'; l.legalDecline = { reason: r.decline_reason || '', at: r.reviewed_at || new Date().toISOString() }; dch = true;
+            l.legalDecline = { reason: r.decline_reason || '', at: r.reviewed_at || new Date().toISOString() }; dch = true;
+            if (l.listedByRole === 'ENTERPRISE') {   // company listing: back to the CEO to fix the title documents and send again
+              l.workflowStatus = 'PENDING_LEGAL_REVIEW'; l.legalReviewKey = null; l.reviewStatus = 'pending';
+              pushPlatformNotification('landlord', 'listing', 'Title Documents Declined by MainTown Legal',
+                `MainTown Legal could not approve the documents for "${l.title}". Reason: ${l.legalDecline.reason}. Open Legal Verification, attach the correct documents and send it again.`,
+                null, 'listing_verification', null, l.ownerId);
+              return;
+            }
+            l.workflowStatus = 'DOCS_DECLINED';
             pushPlatformNotification('landlord', 'listing', 'Documents Declined by MainTown Legal',
               `MainTown Legal could not approve the documents for "${l.title}". Reason: ${l.legalDecline.reason}. Delete the listing and submit it again with the correct documents.`,
               null, 'listing_verification', null, l.ownerId);
@@ -32575,9 +32586,17 @@ available in the Post-Lease Hub and this chat thread.`
     setQuickCardBadge('ent-sales-inspections-card', pendingInsp);
     if (typeof commUnseenForMe === 'function') setQuickCardBadge('ent-sales-commission-card', commUnseenForMe());
   }
+  // Tells staff and the CEO whose property it is: the company's own, or a landlord the company already manages.
+  function entOwnerTag(l) {
+    if (!l) return '';
+    const sty = 'display:inline-block;margin-top:4px;font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid ';
+    if (l.clientOwned) return `<p class="ent-list-sub" style="margin:0;"><span style="${sty}rgba(16,185,129,.5);color:#34d399;">Registered managed property${l.landlordName ? ' · ' + l.landlordName : ''}</span></p>`;
+    if (l.listedByRole === 'ENTERPRISE') return `<p class="ent-list-sub" style="margin:0;"><span style="${sty}rgba(139,92,246,.5);color:#c4b5fd;">Company-owned</span></p>`;
+    return '';
+  }
   function renderSalesListings() {
     const mine = myEnterpriseListings();
-    const statusLabel = { LIVE: 'Live', PENDING_LEGAL_REVIEW: 'Pending Legal Review', PENDING_LANDLORD_VERIFICATION: 'Pending Landlord Verification', PENDING_CEO_REVIEW: 'Awaiting CEO Review' };
+    const statusLabel = { LIVE: 'Live', PENDING_LEGAL_REVIEW: 'Pending CEO approval', LEGAL_REVIEW: 'With MainTown Legal', PENDING_LANDLORD_VERIFICATION: 'Pending Landlord Verification', PENDING_CEO_REVIEW: 'Awaiting CEO Review' };
     const list = document.getElementById('ent-sales-listings-list');
     list.innerHTML = mine.length ? mine.map(l => `
       <div class="ent-list-item">
@@ -32585,6 +32604,7 @@ available in the Post-Lease Hub and this chat thread.`
         <div class="ent-list-text">
           <p class="ent-list-title">${l.title}</p>
           <p class="ent-list-sub">${l.location}${l.estateName ? ' · ' + l.estateName : ''} · ${statusLabel[l.workflowStatus] || l.workflowStatus || 'Live'}</p>
+          ${entOwnerTag(l)}
           ${l.removalRequested ? `<p class="ent-list-sub" style="color:#d97706; margin-top:3px; display:flex; align-items:center; gap:4px;"><i data-lucide="clock" class="w-3 h-3"></i>Removal requested — awaiting CEO review</p>` : ''}
           <button type="button" class="ent-list-action-btn ent-preview-btn" data-preview-listing="${l.id}"><i data-lucide="eye" class="w-3 h-3"></i>Preview</button>
         </div>
@@ -33527,13 +33547,14 @@ available in the Post-Lease Hub and this chat thread.`
   function renderEntInventory() {
     const myListings = enterpriseListings();
     const list = document.getElementById('ent-inventory-list');
-    const statusLabel = { LIVE: 'Live', PENDING_LEGAL_REVIEW: 'Pending Legal Review', PENDING_LANDLORD_VERIFICATION: 'Pending Landlord Verification', PENDING_CEO_REVIEW: 'Awaiting CEO Review' };
+    const statusLabel = { LIVE: 'Live', PENDING_LEGAL_REVIEW: 'Pending CEO approval', LEGAL_REVIEW: 'With MainTown Legal', PENDING_LANDLORD_VERIFICATION: 'Pending Landlord Verification', PENDING_CEO_REVIEW: 'Awaiting CEO Review' };
     list.innerHTML = myListings.length ? myListings.map(l => `
       <div class="ent-list-item">
         <div class="ent-list-icon"><i data-lucide="home" class="w-4 h-4"></i></div>
         <div class="ent-list-text">
           <p class="ent-list-title">${l.title}</p>
           <p class="ent-list-sub">${l.location}${l.estateName ? ' · ' + l.estateName : ''} · ${statusLabel[l.workflowStatus] || l.workflowStatus || 'Live'}</p>
+          ${entOwnerTag(l)}
           <button type="button" class="ent-list-action-btn ent-preview-btn" data-preview-listing="${l.id}"><i data-lucide="eye" class="w-3 h-3"></i>Preview</button>
         </div>
         ${l.removalRequested ? `<span class="status-pill warning">Removal Requested</span>` : ''}
@@ -33772,7 +33793,7 @@ available in the Post-Lease Hub and this chat thread.`
               statusEl.textContent = 'Uploaded successfully';
               iconWrap.innerHTML = `<i data-lucide="check-circle-2" class="w-5 h-5 text-emerald-400"></i>`;
               if (window.lucide) lucide.createIcons();
-              entLegalUploadedDocs[docKey] = true;
+              { const f0 = fileInput.files[0], k0 = MediaStore.newKey('doc'); const dd = entLegalDocSet.find(x => x.id === docKey) || {}; entLegalUploadedDocs[docKey] = { id: docKey, label: dd.label || docKey, fileName: f0.name, fileUrl: MediaStore.store(k0, f0), fileKey: k0 }; }
               document.getElementById('ent-legal-approve-btn').disabled = Object.keys(entLegalUploadedDocs).length === 0;
             }
           }, 130);
@@ -33783,27 +33804,51 @@ available in the Post-Lease Hub and this chat thread.`
     document.getElementById('ent-legal-review-modal').classList.add('open');
   }
   document.getElementById('ent-legal-cancel-btn').addEventListener('click', () => document.getElementById('ent-legal-review-modal').classList.remove('open'));
-  document.getElementById('ent-legal-approve-btn').addEventListener('click', () => {
-    if (document.getElementById('ent-legal-approve-btn').disabled) return;
+  document.getElementById('ent-legal-approve-btn').addEventListener('click', async () => {
+    const btn = document.getElementById('ent-legal-approve-btn');
+    if (btn.disabled) return;
     const l = listings.find(x => x.id == entLegalCurrentId);
     if (!l) return;
-    l.status = 'live';
-    l.workflowStatus = 'LIVE';
-    l.titleDocuments = l.masterTitleLinked ? ['Master Title (linked)'] : entLegalDocSet.filter(d => entLegalUploadedDocs[d.id]).map(d => (d.id === OWNERSHIP_PROOF_DOC.id ? OWNERSHIP_PROOF_DOC.label : d.label));
-    l.legalVerifiedAt = Date.now();
+    // The CEO vouches for the property and attaches the title documents. MainTown Legal still decides: the listing
+    // goes live only after Legal approves, never on the CEO's tap alone.
+    const docs = l.masterTitleLinked ? [] : entLegalDocSet.filter(d => entLegalUploadedDocs[d.id] && entLegalUploadedDocs[d.id].fileKey)
+      .map(d => ({ id: d.id, label: (d.id === OWNERSHIP_PROOF_DOC.id ? OWNERSHIP_PROOF_DOC.label : d.label), fileName: entLegalUploadedDocs[d.id].fileName, fileUrl: entLegalUploadedDocs[d.id].fileUrl, fileKey: entLegalUploadedDocs[d.id].fileKey }));
+    if (!l.masterTitleLinked && !docs.length) { showToast('Upload the title document first'); return; }
+    let legalKey = null;
+    btn.disabled = true;
+    if (docs.length) {
+      showToast('Sending the title documents securely to MainTown Legal...');
+      try {
+        const cid = l.companyId || getEnterpriseCompanyId(), cu = (appState.users && appState.users[cid]) || {}, ent = cu.enterprise || {};
+        legalKey = await LegalBridge.submitPropertyDocs({
+          id: l.id, title: l.title, type: l.type, ownerId: cid, agentId: null, agentName: null, address: l.location,
+          companyOwned: { company_name: ent.companyName || null, cac: ent.cacNumber || null, ceo_name: cu.name || null, ceo_kyc_name: cu.legalName || null,
+                          accepted_names: [ent.companyName, cu.legalName || cu.name].filter(Boolean), approved_by_ceo: true, listed_by_staff: l.listedByStaffId || null },
+          listingData: { id: l.id, prototypeRef: l.prototypeRef || null, photoKeys: Array.isArray(l.photoKeys) ? l.photoKeys.slice() : [], videoKey: l.videoKey || null }
+        }, docs, { name: cu.name || null, legalName: cu.legalName || null, phone: cu.phone || null, email: cu.email || null });
+      } catch (err) {
+        console.warn('[MainTown] legal submit failed', err);
+        showToast(err && err.userMessage ? err.userMessage : 'We could not send the documents. Check your connection and try again.');
+        btn.disabled = false; return;
+      }
+    }
+    l.status = 'draft';
+    l.workflowStatus = 'LEGAL_REVIEW';
+    l.legalReviewKey = legalKey;
+    l.reviewStatus = 'pending';
+    l.titleDocuments = l.masterTitleLinked ? ['Master Title (linked)'] : docs.map(d => d.label);
+    l.ceoApprovedAt = Date.now();
     saveListings();
     document.getElementById('ent-legal-review-modal').classList.remove('open');
-    showToast('Title verified — listing is now live with active automated payout protection');
+    showToast('Approved by you. MainTown Legal now reviews the title documents. The listing goes live after Legal approves.');
     renderEntLegal();
     window.dispatchEvent(new Event('maintown_state_updated'));
-    // Legal documents are now verified and the listing is LIVE — the Sales
-    // staff member who posted it can now take inspections/chat with tenants
-    // on the CEO's behalf (see enterpriseSalesStaffIdFor()).
     if (l.listedByRole === 'ENTERPRISE' && l.listedByStaffId) {
-      pushPlatformNotification('sales', 'inspection', 'Listing is Now Live',
-        `Legal documents for ${l.title} are verified and the listing is now LIVE — you can start taking inspections on the CEO's behalf.`,
-        { screen: 'screen-ent-sales' }, 'LISTING_LIVE', null, l.listedByStaffId);
+      pushPlatformNotification('sales', 'inspection', 'Listing Approved by the CEO',
+        `The CEO approved "${l.title}" and sent the title documents to MainTown Legal. You will be told when it is live.`,
+        { screen: 'screen-ent-sales' }, 'LISTING_CEO_APPROVED', null, l.listedByStaffId);
     }
+    if (legalKey) LegalPoll.start();
   });
 
   // ---- CEO's view of the Legal library: (1) agreements/contracts that clients
