@@ -12168,8 +12168,38 @@ This voucher is auto-generated and serves as proof of settlement.`;
   function isCompanyOwnedListing(listing) {
     return isEnterpriseListing(listing) && !listing.clientOwned;
   }
+  // Company listings: a request goes to the sales rep whose referral link the buyer arrived through
+  // (first link wins for 30 days). With no valid link it goes to the CEO, who either assigns a rep or
+  // handles the deal personally. Returns the rep's id, or null when the CEO holds the request.
+  const MT_REF_KEY = 'mt_ref', MT_REF_DAYS = 30;
+  (function captureRef() {
+    try {
+      const q = new URLSearchParams(location.search), rep = q.get('ref');
+      if (!rep) return;
+      const cur = JSON.parse(localStorage.getItem(MT_REF_KEY) || 'null');
+      if (cur && cur.rep && (Date.now() - cur.at) < MT_REF_DAYS * 864e5) return; // first link wins
+      localStorage.setItem(MT_REF_KEY, JSON.stringify({ rep: String(rep), co: q.get('co') || '', at: Date.now() }));
+    } catch (e) {}
+  })();
+  // The link carries the rep's and the company's Supabase ids, so it works on a buyer's phone that has never seen the rep.
+  function referralRepFor(listing) {
+    try {
+      const r = JSON.parse(localStorage.getItem(MT_REF_KEY) || 'null');
+      if (!r || !r.rep || (Date.now() - r.at) > MT_REF_DAYS * 864e5) return null;
+      const co = listing && (listing.companyId || listing.ownerId);
+      if (!co || !r.co || String(mtMapId(co)) !== String(r.co)) return null;
+      const local = Object.keys(appState.users || {}).find(k => String((appState.users[k] || {}).supabaseUserId || '') === String(r.rep) || k === String(r.rep));
+      return local || String(r.rep);
+    } catch (e) {}
+    return null;
+  }
   function enterpriseSalesStaffIdFor(listing) {
-    return isEnterpriseListing(listing) ? (listing.listedByStaffId || null) : null;
+    return isEnterpriseListing(listing) ? referralRepFor(listing) : null;
+  }
+  function salesRepsOfCompany(companyId) { return companyStaffIdsByRole(companyId, 'sales'); }
+  function repReferralLink(uid) {
+    const u = (appState.users || {})[uid] || {};
+    return location.origin + location.pathname + '?ref=' + encodeURIComponent(mtMapId(uid)) + '&co=' + encodeURIComponent(mtMapId(u.companyId || ''));
   }
 
   // ---- Payee name: who actually receives the money on a listing ----
@@ -14209,6 +14239,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
   function markListingUnavailableAfterCheckout(listing) {
     if (!listing) return;
     const realL = listings.find(x => String(x.id) === String(listing.id)) || listing;
+    try { if (window.MTRBooking) MTRBooking.sellUnits(realL); } catch (e) {}
     // Several plots for sale: only this buyer's plots are taken. The listing stays live until the last plot goes.
     if (realL.type === 'land' && plotsRemaining(realL) > 0) {
       const units = Number(listing._plotUnits) || 1, left = plotsRemaining(realL) - units;
@@ -19935,6 +19966,9 @@ This voucher is auto-generated and serves as proof of settlement.`;
       ? `<button type="button" class="insp-mgr-btn insp-mgr-accept" data-action="accept" data-sched-id="${s.id}"><i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i>Confirm</button>
          <button type="button" class="insp-mgr-btn insp-mgr-decline" data-action="decline" data-sched-id="${s.id}"><i data-lucide="x-circle" class="w-3.5 h-3.5"></i>Decline</button>`
       : '';
+    const ceoCanAssign = s.feeType === 'enterprise' && !s.sales_staff_id && s.landlord_id && s.landlord_id === getCurrentUserId() && s.status !== 'Conducted' && s.status !== 'Declined';
+    const assignHtml = ceoCanAssign
+      ? `<button type="button" class="insp-mgr-btn insp-mgr-info" data-action="assignRep" data-sched-id="${s.id}"><i data-lucide="user-plus" class="w-3.5 h-3.5"></i>Assign to sales rep</button>` : '';
     return `
       <div class="insp-mgmt-card" data-sched-id="${s.id}">
         <div class="insp-mgmt-top" style="padding-right:0; margin-bottom:12px;">
@@ -19954,7 +19988,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
         <div class="insp-mgmt-actions-row">
           <button type="button" class="insp-mgr-btn insp-mgr-info" data-action="viewTenant" data-sched-id="${s.id}">View ${isLandSale ? 'Client' : 'Client'} Info</button>
           ${chatManagerButtonHTML(s, `data-sched-id="${s.id}"`)}
-          ${hostActionsHtml}
+          ${assignHtml}${hostActionsHtml}
         </div>
       </div>`;
   }
@@ -19988,8 +20022,51 @@ This voucher is auto-generated and serves as proof of settlement.`;
   // listings they personally posted (see sales_staff_id at booking time) —
   // this only ever fills up once that listing has cleared Legal/CEO review
   // and gone LIVE, since tenants can't discover/book a non-LIVE listing.
-  function renderSalesInspectionsManager() { renderInspectionsManagerInto('ent-sales-inspections-list', 'sales'); }
+  function renderSalesInspectionsManager() {
+    renderInspectionsManagerInto('ent-sales-inspections-list', 'sales');
+    try {
+      const host = document.getElementById('ent-sales-inspections-list'); if (!host) return;
+      let c = document.getElementById('ent-sales-reflink');
+      if (!c) { c = document.createElement('div'); c.id = 'ent-sales-reflink'; host.parentNode.insertBefore(c, host); }
+      const link = repReferralLink(getCurrentUserId());
+      c.innerHTML = '<div style="border:1px solid #e2e8f0;border-radius:14px;padding:12px 14px;margin-bottom:14px"><p style="font-weight:700;font-size:13px;margin-bottom:4px">Your referral link</p><p style="font-size:12px;color:#64748b;margin-bottom:8px">Share it on WhatsApp or Instagram. Buyers who arrive through it and request an inspection or purchase are assigned to you for 30 days.</p><p style="font-size:12px;word-break:break-all;background:#f8fafc;border-radius:8px;padding:8px;margin-bottom:8px">' + link.replace(/&/g, '&amp;') + '</p><button type="button" id="ent-sales-reflink-copy" class="ent-list-action-btn">Copy link</button></div>';
+      document.getElementById('ent-sales-reflink-copy').onclick = () => { try { navigator.clipboard.writeText(link); showToast('Link copied.'); } catch (e) { showToast('Copy: ' + link); } };
+    } catch (e) {}
+  }
 
+  // CEO: hand a company request to one sales rep (or keep it and handle the deal personally).
+  function openAssignRepModal(schedId) {
+    const sched = schedules.find(x => String(x.id) === String(schedId)); if (!sched) return;
+    const reps = salesRepsOfCompany(getCurrentUserId());
+    const old = document.getElementById('assign-rep-modal'); if (old) old.remove();
+    const m = document.createElement('div'); m.id = 'assign-rep-modal';
+    m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:99999;display:flex;align-items:flex-end;justify-content:center;';
+    const esc = t => String(t == null ? '' : t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    m.innerHTML = '<div style="background:#fff;width:100%;max-width:480px;border-radius:20px 20px 0 0;padding:20px;max-height:80vh;overflow:auto">' +
+      '<p style="font-weight:700;font-size:16px;margin-bottom:4px">Who handles this buyer?</p>' +
+      '<p style="font-size:13px;color:#64748b;margin-bottom:14px">' + esc(sched.title) + ' \u00b7 ' + esc(sched.tenantName || 'Buyer') + '. Only the person you choose can chat with the buyer, run the inspection and earn the commission.</p>' +
+      (reps.length ? reps.map(id => '<button type="button" data-rep="' + esc(id) + '" style="display:block;width:100%;text-align:left;padding:12px 14px;margin-bottom:8px;border:1px solid #e2e8f0;border-radius:12px;background:#fff;font-weight:600">' + esc((appState.users[id] || {}).name || 'Sales rep') + '</button>') .join('') : '<p style="font-size:13px;color:#64748b;margin-bottom:10px">You have no sales reps yet. Add staff from your company dashboard, or handle this one yourself.</p>') +
+      '<button type="button" data-rep="" style="display:block;width:100%;padding:12px;border-radius:12px;background:#0f172a;color:#fff;font-weight:700;margin-top:4px">I will handle it myself</button></div>';
+    m.addEventListener('click', ev => {
+      const b = ev.target.closest('[data-rep]');
+      if (!b && ev.target !== m) return;
+      if (b) {
+        const rep = b.dataset.rep;
+        if (rep) {
+          sched.sales_staff_id = rep; sched.landlord_id = null; sched.feeType = 'enterprise';
+          const conv = (typeof conversations !== 'undefined' ? conversations : []).find(c => c.inspectionId === sched.inspectionId); if (conv) conv.salesStaffId = rep;
+          const insp = (typeof inspections !== 'undefined' ? inspections : []).find(x => String(x.id) === String(sched.inspectionId)); if (insp) insp.salesStaffId = rep;
+          saveSchedules(); try { saveInspections(); } catch (e) {}
+          const nm = (appState.users[rep] || {}).name || 'your sales rep';
+          pushPlatformNotification('sales', 'inspection', 'Buyer assigned to you', (sched.tenantName || 'A buyer') + ' requested an inspection for ' + sched.title + '. Your CEO assigned it to you.', { screen: 'screen-ent-sales' }, 'INSPECTION_ASSIGNED', null, rep);
+          showToast('Assigned to ' + nm + '.');
+        } else showToast('You are handling this buyer. Confirm or decline the request below.');
+      }
+      m.remove();
+      renderLandlordInspectionsManager(); renderAgentInspectionsManager(); if (typeof renderSalesInspectionsManager === 'function') renderSalesInspectionsManager();
+    });
+    document.body.appendChild(m);
+  }
   function handleInspectionsManagerClick(e) {
     const btn = e.target.closest('[data-action][data-sched-id]');
     if (!btn) return;
@@ -20003,6 +20080,8 @@ This voucher is auto-generated and serves as proof of settlement.`;
       if (typeof renderSalesInspectionsManager === 'function') renderSalesInspectionsManager();
       navigateTo('screen-messages');
       openThreadDetail(convId);
+    } else if (btn.dataset.action === 'assignRep') {
+      openAssignRepModal(id);
     } else if (btn.dataset.action === 'viewTenant') {
       openTenantInfoModalFromSchedule(id);
     } else if (btn.dataset.action === 'accept') {
@@ -23066,7 +23145,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
     inspectionNotifications.unshift({
       id: notifId,
       forRole,
-      forUserId: salesStaffId || null,
+      forUserId: salesStaffId || (isEnterpriseListing(listing) ? (listing.companyId || listing.ownerId || null) : null),
       listingTitle: listing.title,
       tenantName, tenantOccupation, tenantPhoto, tenantPhone, tenantEmail,
       unread: true
@@ -23077,9 +23156,11 @@ This voucher is auto-generated and serves as proof of settlement.`;
     // now surfaces EXCLUSIVELY through the Notification Bell. The route
     // carries the tenant-bio notifId so the CTA opens the tenant's KYC/bio
     // card directly (see openNotificationDetailModal's 'tenantBio' handling).
+    const ceoHolds = !salesStaffId && isEnterpriseListing(listing);
     pushPlatformNotification(forRole, 'inspection', 'New Inspection Request',
-      `${tenantName} activated an inspection for ${listing.title}.`,
-      { screen: 'tenantBio', notifId }, 'INSPECTION_ACTIVATED', null, salesStaffId || null);
+      ceoHolds ? `${tenantName} requested an inspection for ${listing.title}. Assign it to a sales rep or handle it yourself.`
+               : `${tenantName} activated an inspection for ${listing.title}.`,
+      { screen: 'tenantBio', notifId }, 'INSPECTION_ACTIVATED', null, salesStaffId || (ceoHolds ? (listing.companyId || listing.ownerId) : null));
 
     // ---- CEO Transparency Feed ----
     // The CEO never gets the actionable "Awaiting Your Response" task for an
@@ -23397,7 +23478,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
       listingTitle: inspectionListing.title,
       listingImg: inspectionListing.img,
       date, time,
-      feeType: isAgent ? 'agent' : (salesStaffId ? 'enterprise' : 'landlord'),
+      feeType: isAgent ? 'agent' : ((salesStaffId || isEnterpriseListing(inspectionListing)) ? 'enterprise' : 'landlord'),
       fee,
       status: 'pending', // pending -> accepted -> completed
       waiverAcceptedAt: new Date().toISOString(), waiverVersion: 'SVW-1.0'
@@ -23410,7 +23491,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
     // Inspections Manager dashboard filters key off of.
     schedules.unshift({
       id: inspId, title: inspectionListing.title, img: inspectionListing.img, location: inspectionListing.location,
-      date, time, feeType: isAgent ? 'agent' : (salesStaffId ? 'enterprise' : 'landlord'), fee,
+      date, time, feeType: isAgent ? 'agent' : ((salesStaffId || isEnterpriseListing(inspectionListing)) ? 'enterprise' : 'landlord'), fee,
       status: 'Pending Approval', conversationId: null, inspectionId: inspId,
       transactionType: isLand ? 'LAND_SALE' : 'RENTAL',
       category: inspectionCategoryOf(inspectionListing),
@@ -23428,7 +23509,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
       // them (on the CEO's behalf) — landlord_id/agent_id are left null so
       // this never leaks onto the CEO's or an unrelated Agent's Inspections
       // Manager; sales_staff_id is the sole ownership key for these.
-      landlord_id: isAgent ? null : (salesStaffId ? null : ownerId),
+      landlord_id: isAgent ? null : (salesStaffId ? null : (isEnterpriseListing(inspectionListing) ? (inspectionListing.companyId || ownerId) : ownerId)),   // unassigned company requests wait with the CEO
       agent_id: isAgent ? ownerId : null,
       sales_staff_id: salesStaffId,
       // Site Visit Safety Waiver & Indemnity acceptance record (per booking).
@@ -23448,7 +23529,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
         property_title: inspectionListing.title,
         client_id: 'user_client_01',
         client_name: buyerName,
-        landlord_id: isAgent ? null : (salesStaffId ? null : ownerId),
+        landlord_id: isAgent ? null : (salesStaffId ? null : (isEnterpriseListing(inspectionListing) ? (inspectionListing.companyId || ownerId) : ownerId)),   // unassigned company requests wait with the CEO
         agent_id: isAgent ? ownerId : null,
         sales_staff_id: salesStaffId,
         transaction_type: 'LAND_SALE',
@@ -23773,34 +23854,45 @@ This voucher is auto-generated and serves as proof of settlement.`;
           const d = r.details || {};
           const isLand = r.flow === 'land_inspection';
           const asAgent = r.i_am_host && String(r.host_role || '').toLowerCase() === 'agent';
+          const asSales = String(r.host_role || '').toLowerCase() === 'sales_staff';
           let img = null; try { const l = (typeof listings !== 'undefined' ? listings : []).find(x => String(x.id) === String(r.listing_id)); if (l) img = l.img || null; } catch (e) {}
           sched = {
             id: nid, title: r.listing_title || 'Property', img: img, location: r.location || '',
-            date: r.scheduled_date || '', time: r.scheduled_time || '', feeType: d.fee_type || (asAgent ? 'agent' : 'landlord'), fee: d.fee != null ? d.fee : 0,
+            date: r.scheduled_date || '', time: r.scheduled_time || '', feeType: d.fee_type || (asAgent ? 'agent' : ((asSales || d.company_owned) ? 'enterprise' : 'landlord')), fee: d.fee != null ? d.fee : 0,
             status: 'Pending Approval', conversationId: null, inspectionId: nid,
             transactionType: isLand ? 'LAND_SALE' : 'RENTAL', category: d.category || null, escrowMode: d.escrow_mode || null,
             tenantName: r.guest_name || 'Guest', tenantOccupation: 'Not specified', tenantPhoto: null, tenantPhone: null, tenantEmail: null,
             inspection_id: iid, slot_id: d.slot_id || null, property_id: r.listing_id, property_title: r.listing_title || 'Property',
             address: r.location || '', scheduled_date: r.scheduled_date || '', scheduled_time: r.scheduled_time || '', escrow_amount: d.fee != null ? d.fee : 0,
             tenant_id: r.i_am_guest ? me : (r.guest_id || null),
-            landlord_id: (r.i_am_host && !asAgent) ? me : null,
+            landlord_id: (r.i_am_host && !asAgent && !asSales) ? me : null,
             agent_id: asAgent ? me : null,
-            sales_staff_id: null, chat_unlocked: false, fromBackend: true
+            sales_staff_id: asSales ? (r.i_am_handler ? me : String(r.host_id)) : null, chat_unlocked: false, fromBackend: true
           };
           schedules.unshift(sched);
           saveSchedules();
           touched = true;
+        }
+        // Assignment made on the website (or another phone): follow the handler the server holds.
+        if (String(r.host_role || '').toLowerCase() === 'sales_staff' && r.host_id) {
+          const localRep = Object.keys(appState.users || {}).find(k => String((appState.users[k] || {}).supabaseUserId || '') === String(r.host_id)) || (String(r.host_id) === String(mtSbUid()) ? me : null);
+          const repId = localRep || String(r.host_id);
+          if (sched.sales_staff_id !== repId) {
+            sched.sales_staff_id = repId; sched.landlord_id = null; sched.feeType = 'enterprise';
+            const cv = (typeof conversations !== 'undefined' ? conversations : []).find(c => c.inspectionId === sched.inspectionId); if (cv) cv.salesStaffId = localRep;
+            saveSchedules(); touched = true;
+          }
         }
         if (sched.status === 'Pending Approval' && remote === 'Confirmed') { acceptSchedule(sched.id); touched = true; }
         else if (sched.status === 'Pending Approval' && remote === 'Declined') { declineInspectionSchedule(sched.id); touched = true; }
         else if (sched.status === 'Confirmed' && remote === 'Conducted') { markInspectionConducted(sched.id); touched = true; }
         // tell the reporter this phone already knows this state, so it does not send a duplicate event
         if (touched) changed = true;
-        if (touched) seen[key] = { fp: [sched.status, sched.scheduled_date || sched.date, sched.scheduled_time || sched.time].join('|'), status: sched.status, n: 1 };
+        if (touched) seen[key] = { fp: [sched.status, sched.scheduled_date || sched.date, sched.scheduled_time || sched.time, sched.agent_id || sched.sales_staff_id || sched.landlord_id || ''].join('|'), status: sched.status, n: 1 };
       });
       if (changed) {
         try { localStorage.setItem('mtr_insp_reported', JSON.stringify(seen)); } catch (e) {}
-        try { renderSchedulesScreen(); renderInspectionsSummaryCard(); renderLandlordInspectionsManager(); renderAgentInspectionsManager(); } catch (e) {}
+        try { renderSchedulesScreen(); renderInspectionsSummaryCard(); renderLandlordInspectionsManager(); renderAgentInspectionsManager(); if (typeof renderSalesInspectionsManager === 'function') renderSalesInspectionsManager(); } catch (e) {}
         try { if (window.lucide) lucide.createIcons(); } catch (e) {}
       }
     } catch (e) {} finally { mtPullBusy = false; }
@@ -24248,7 +24340,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
       const { role: itemOwnerRole, ownerId: itemOwnerId } = getListingOwnership(item);
       const isAgent = itemOwnerRole === 'AGENT';
       const salesStaffId = enterpriseSalesStaffIdFor(item);
-      const cartFeeType = isAgent ? 'agent' : (salesStaffId ? 'enterprise' : 'landlord');
+      const cartFeeType = isAgent ? 'agent' : ((salesStaffId || isEnterpriseListing(item)) ? 'enterprise' : 'landlord');
       const fee = cartFeeFor(item);
       const inspId = item._inspId || (Date.now() + Math.floor(Math.random() * 1000));
       const convId = inspId + 1;
@@ -30753,11 +30845,20 @@ available in the Post-Lease Hub and this chat thread.`
     }
     async function upload(path, blob, mime) {
       const c = cfg();
-      const res = await fetch(c.url + '/storage/v1/object/legal-docs/' + path, {
-        method: 'POST',
-        headers: { apikey: c.key, 'Content-Type': mime, 'x-upsert': 'false' }, // apikey only, same as the working listing uploads: a publishable key is not a JWT and Storage rejects it as a Bearer token
-        body: blob
-      });
+      let res = null, lastErr = null;
+      for (let i = 0; i < 3 && !res; i++) {
+        try {
+          res = await fetch(c.url + '/storage/v1/object/legal-docs/' + path, {
+            method: 'POST',
+            headers: { apikey: c.key, 'Content-Type': mime, 'x-upsert': 'false' }, // apikey only, same as the working listing uploads
+            body: blob
+          });
+          if (res.status >= 500) { lastErr = new Error('upload ' + res.status); res = null; }
+        } catch (e) { lastErr = e; res = null; }
+        if (!res && i < 2) await new Promise(r => setTimeout(r, 800 * (i + 1)));
+      }
+      if (!res) throw new Error('upload network ' + ((lastErr && lastErr.message) || 'failed'));
+      if (!res.ok && lastErr && /Duplicate|exists/i.test(await res.clone().text().catch(() => ''))) return; // a retry after a dropped connection: the first copy already landed
       if (!res.ok) { let t = ''; try { t = await res.text(); } catch (e) {} throw new Error('upload ' + res.status + ' ' + t.slice(0, 140)); }
     }
     async function insertRow(table, row) {
@@ -30844,7 +30945,8 @@ available in the Post-Lease Hub and this chat thread.`
       await insertRow('legal_reviews', {
         event_key: key, listing_ref: String((entry.listingData && entry.listingData.prototypeRef) || ((entry.listingData && RemoteFeed.refOf) ? RemoteFeed.refOf(entry.listingData) : entry.id)), listing_title: entry.title || null, listing_type: entry.type || null,
         owner_name: (owner && (owner.legalName || owner.name)) || null, submitted_by_id: String(entry.ownerId || ''),
-        submitted_by_name: (owner && owner.name) || null, submitted_by_role: 'landlord',   // keep the value the table already accepts; owner-agent / company-owned are marked in the meta record agent_name: entry.agentName || null,
+        submitted_by_name: (owner && owner.name) || null, submitted_by_role: 'landlord',   // keep the value the table already accepts; owner-agent / company-owned are marked in the meta record
+        agent_name: entry.agentName || null,
         attempt, documents: out
       });
       entry.legalAttempts = attempt;
@@ -36111,6 +36213,17 @@ available in the Post-Lease Hub and this chat thread.`
     }
 
     // ---------- booking side ----------
+    function multiUnit(l) { try { return !!l && l.remoteId != null && ((typeof plotsRemaining === 'function' && plotsRemaining(l) > 0) || (typeof unitsRemaining === 'function' && unitsRemaining(l) > 0)); } catch (e) { return false; } }
+    async function holdUnits(listing, ref) {
+      if (!multiUnit(listing)) return { ok: true };
+      try {
+        const r = await rpc('mt_hold_units', { p_listing: listingKey(listing), p_units: Number(listing._plotUnits) || 1, p_ref: ref, p_holder: userId(), p_hours: 48 });
+        if (r.ok) return { ok: true };
+        if (rejected(r, 'units_gone')) return { ok: false, message: (r.body && r.body.message) || 'Those units were just taken. Please choose fewer or try another.' };
+      } catch (e) {}
+      return { ok: true };   // database not reachable or migration not run: do not block the buyer
+    }
+    function sellUnits(listing) { if (multiUnit(listing)) rpc('mt_sell_units', { p_listing: listingKey(listing), p_holder: userId() }).catch(() => {}); }
     async function reserve(listing, date, label, bookingRef) {
       const p = parseSlot(label);
       if (!p) return { ok: true, skipped: true };
@@ -36119,7 +36232,12 @@ available in the Post-Lease Hub and this chat thread.`
           p_property_id: listingKey(listing), p_date: date, p_start: p.start, p_end: p.end,
           p_user_id: userId(), p_device: deviceId(), p_booking_ref: bookingRef
         });
-        if (r.ok) return { ok: true, slotId: (r.body && r.body.slot_id) || null };
+        if (r.ok) {
+          // Several units / plots on this listing: hold this buyer's units for 48 hours. If they are gone, give the slot back.
+          const hu = await holdUnits(listing, bookingRef);
+          if (!hu.ok) { releaseSlot(bookingRef, true); return { ok: false, message: hu.message }; }
+          return { ok: true, slotId: (r.body && r.body.slot_id) || null };
+        }
         if (rejected(r, 'slot_taken')) return { ok: false, taken: true, message: (r.body && r.body.message) || MSG_SLOT };
         console.warn('[MainTown] slot lock skipped', r.status, r.body);
       } catch (e) { console.warn('[MainTown] slot lock unreachable', e && e.message); }
@@ -36142,6 +36260,7 @@ available in the Post-Lease Hub and this chat thread.`
     }
     function releaseSlot(ref, byTenant) {
       if (!ref) return;
+      rpc('mt_release_units', { p_ref: ref }).catch(() => {});   // free any units held for this request
       const box = rd(LS_REL, []);
       if (!box.some(j => j.ref === ref)) box.push({ ref: ref, byTenant: !!byTenant });
       wr(LS_REL, box);
@@ -36290,7 +36409,7 @@ available in the Post-Lease Hub and this chat thread.`
 
     return {
       parseSlot: parseSlot, refreshBooked: refreshBooked, isBooked: isBooked, allBooked: allBooked,
-      reserve: reserve, releaseSlot: releaseSlot,
+      reserve: reserve, releaseSlot: releaseSlot, sellUnits: sellUnits,
       gate: gate, ensureHold: ensureHold, releaseHold: releaseHold, canPay: canPay, listingKey: listingKey,
       propertyTaken: propertyTaken, syncCancellations: syncCancellations
     };
@@ -36395,7 +36514,7 @@ available in the Post-Lease Hub and this chat thread.`
           scheduled_date: s.scheduled_date || s.date || null, scheduled_time: s.scheduled_time || s.time || null,
           status: s.status || null,
           details: { category: s.category || categoryOfListing(s.property_id), slot_id: s.slot_id || null, fee: s.fee != null ? s.fee : null, escrow_mode: s.escrowMode || null, cancellation_reason: s.cancellationReason || null },
-          fp: [s.status, s.scheduled_date || s.date, s.scheduled_time || s.time].join('|')
+          fp: [s.status, s.scheduled_date || s.date, s.scheduled_time || s.time, hostId || ''].join('|')
         });
       });
 
