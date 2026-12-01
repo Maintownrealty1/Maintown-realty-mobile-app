@@ -12120,6 +12120,10 @@ This voucher is auto-generated and serves as proof of settlement.`;
   // same localStorage-backed session record used by loginAsDemoUser/
   // checkAutoRelogin (defined further below — safe to call from here since
   // function declarations are hoisted for the whole script). ----
+  function getCurrentUserDisplayName() {
+    const u = (typeof loadCurrentUser === 'function') ? loadCurrentUser() : null;
+    return (u && (u.name || u.fullName)) || null;
+  }
   function getCurrentUserId() {
     const u = (typeof loadCurrentUser === 'function') ? loadCurrentUser() : null;
     return u ? u.id : null;
@@ -13154,6 +13158,11 @@ This voucher is auto-generated and serves as proof of settlement.`;
           }
           set('reviewStatus', 'pending'); set('adminHidden', false);
         }
+        else if (st === 'closed' && /^Removal approved/i.test(note)) {
+          // MainTown approved the host's removal request: the listing leaves the host's list too.
+          l._dropNow = true; changed = true;
+          try { pushPlatformNotification('landlord', 'listing', 'Listing Removed', `MainTown approved your request. "${l.title}" has been removed.`, null, 'listing_verification', null, l.ownerId); } catch (e) {}
+        }
         else if (st === 'closed') {
           if (l.reviewStatus !== 'closed' && l.workflowStatus !== 'DOCS_DECLINED') {   // first time we learn it was declined: tell the host why
             try {
@@ -13184,6 +13193,28 @@ This voucher is auto-generated and serves as proof of settlement.`;
           }
         }
       });
+      // Removal approved by MainTown: take those listings out of the host's lists as well.
+      const gone = listings.filter(l => l && l._dropNow);
+      if (gone.length) {
+        const ids = new Set(gone.map(l => String(l.id)));
+        for (let i = listings.length - 1; i >= 0; i--) if (listings[i] && listings[i]._dropNow) listings.splice(i, 1);
+        try { for (let i = landlordProperties.length - 1; i >= 0; i--) if (ids.has(String(landlordProperties[i].listingId))) landlordProperties.splice(i, 1); } catch (e) {}
+        try { for (let i = agentListings.length - 1; i >= 0; i--) if (ids.has(String(agentListings[i].listingId))) agentListings.splice(i, 1); } catch (e) {}
+        try { renderLandlordList(); renderAgentListings(); } catch (e) {}
+      }
+      // A declined removal request: tell the host why (the listing stays).
+      const asked = listings.filter(l => l && l.removalRequested && l.remoteId != null);
+      if (asked.length && !reconcileOwn._busy) {
+        reconcileOwn._busy = true;
+        removalOutcomes(asked.map(l => l.remoteId)).then(rows => {
+          (rows || []).filter(r => r.status === 'declined').forEach(r => {
+            const l = asked.find(x => String(x.remoteId) === String(r.listing_id)); if (!l) return;
+            delete l.removalRequested;
+            try { pushPlatformNotification('landlord', 'listing', 'Removal Request Declined', `MainTown did not remove "${l.title}". Reason: ${r.note || 'not given'}.`, null, 'listing_verification', null, l.ownerId); } catch (e) {}
+            saveListings();
+          });
+        }).catch(() => {}).finally(() => { reconcileOwn._busy = false; });
+      }
       return changed;
     }
     function applyRows(rows) {
@@ -13244,7 +13275,20 @@ This voucher is auto-generated and serves as proof of settlement.`;
       document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
       window.addEventListener('online', tick);
     }
-    return { start, tick, pull, pushPending, onLocalSave, config: CFG, refOf };
+    // ---- Host deletes / removal requests: the server decides (it knows about payments, holds, bookings and inspections) ----
+    async function removalRpc(name, args) {
+      const res = await api('/rest/v1/rpc/' + name, { method: 'POST', headers: hdr({ 'Content-Type': 'application/json' }), body: JSON.stringify(args) });
+      return res.json();
+    }
+    function removeRemote(l, host, role) {
+      if (!l || l.remoteId == null) return Promise.resolve({ result: 'local' });
+      return removalRpc('host_remove_listing', { p_id: String(l.remoteId), p_ref: refOf(l), p_host: host || null, p_role: role || null, p_reason: null });
+    }
+    function requestRemoval(l, host, role, reason) {
+      return removalRpc('host_request_removal', { p_id: String(l.remoteId), p_ref: refOf(l), p_host: host || null, p_role: role || null, p_reason: reason || null });
+    }
+    function removalOutcomes(ids) { return removalRpc('my_removal_status', { p_ids: ids.map(String) }); }
+    return { start, tick, pull, pushPending, onLocalSave, config: CFG, refOf, removeRemote, requestRemoval, removalOutcomes };
   })();
   window.MainTownRemoteFeed = RemoteFeed; // handy for debugging: MainTownRemoteFeed.tick()
 
@@ -19878,7 +19922,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
       const previewHtml = previewListing ? previewBtn(previewListing.id) : '';
       const rentBtn = (previewListing && previewListing.type === 'rent' && previewListing.usage === 'commercial' && previewListing.ownerId === getCurrentUserId())
         ? `<button type="button" class="s5-list-action-btn s5-list-preview-btn" data-action="rentReview" data-listing-id="${previewListing.id}"><i data-lucide="trending-up" class="w-3 h-3"></i>Update rent</button>` : '';
-      const delHtml = soldBadge ? '' : `<button type="button" class="s5-list-action-btn s5-list-delete-btn" data-action="delete" data-title="${p.title}" title="Delete listing"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>`;
+      const delHtml = soldBadge ? '' : `<button type="button" class="s5-list-action-btn s5-list-delete-btn" data-action="delete" data-title="${p.title}" data-listing-id="${previewListing ? previewListing.id : (p.listingId || '')}" title="Delete listing"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>`;
       const syncHint = (soldListing && soldListing.syncError && soldListing.remoteId == null) ? ' · Not received by MainTown yet, retrying. ' + String(soldListing.syncError).replace(/[<>"]/g, ' ').replace(/\s+/g, ' ').slice(0, 110) : '';
       return propCard(p.title, p.address + syncHint, badgeHtml, previewHtml + btnHtml + rentBtn, delHtml);
     }).join('');
@@ -19916,7 +19960,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
       publishListingByTitle(pubBtn.dataset.title, 'landlord');
       renderLandlordList();
     } else if (delBtn) {
-      openDeleteListingModal(delBtn.dataset.title, 'landlord');
+      openDeleteListingModal(delBtn.dataset.title, 'landlord', delBtn.dataset.listingId);
     }
   });
 
@@ -20491,7 +20535,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
         </div>
         <div class="s5-list-status-col" style="flex-direction:row; align-items:center;">
           ${actionHtml}
-          ${isListingUnavailable(listings.find(x => String(x.id) === String(l.listingId))) ? '' : `<button type="button" class="s5-list-action-btn s5-list-delete-btn" data-action="delete" data-title="${l.title}" title="Delete listing"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>`}
+          ${isListingUnavailable(listings.find(x => String(x.id) === String(l.listingId))) ? '' : `<button type="button" class="s5-list-action-btn s5-list-delete-btn" data-action="delete" data-title="${l.title}" data-listing-id="${l.listingId || ''}" title="Delete listing"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>`}
         </div>
       </div>`;
     }).join('') + webRows.map(mtWebListingCard).join('');
@@ -20530,7 +20574,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
       publishListingByTitle(pubBtn.dataset.title, 'agent');
       renderAgentListings();
     } else if (delBtn) {
-      openDeleteListingModal(delBtn.dataset.title, 'agent');
+      openDeleteListingModal(delBtn.dataset.title, 'agent', delBtn.dataset.listingId);
     }
   });
 
@@ -20604,20 +20648,39 @@ This voucher is auto-generated and serves as proof of settlement.`;
   let deleteListingTitle = null;
   let deleteListingRole = null;
 
-  function openDeleteListingModal(title, role) {
-    // Once a client has paid (SOLD / RENTED / booked) only MainTown takes the
-    // listing off the feed; owners and agents can delete only while it's live.
-    const paidListing = listings.find(l => l.title === title);
-    if (paidListing && paidListing.type === 'shortlet' && (shortletBookings || []).some(b => String(b.listingId) === String(paidListing.id) && shortletHoldsDates(b))) {
-      showToast('This shortlet has upcoming or current bookings. Cancel them first, or wait until they check out.');
-      return;
-    }
-    if (isListingUnavailable(paidListing)) {
-      showToast('This listing has been paid for and can no longer be deleted');
+  // Why this listing cannot be deleted right now (null = free). The server checks the same rules again.
+  function listingLockReason(l) {
+    if (!l) return null;
+    if (isListingUnavailable(l)) return 'It has been paid for (rented or sold), so it is locked.';
+    const id = String(l.id);
+    if ((shortletBookings || []).some(b => String(b.listingId) === id && shortletHoldsDates(b))) return 'It has upcoming or current shortlet bookings.';
+    if ((eventBookings || []).some(b => String(b.listingId) === id && !/cancel|declin|complet|past/i.test(String(b.status || '')) && (!b.date || new Date(b.date + 'T23:59:59') >= new Date()))) return 'It has an upcoming event booking.';
+    if ((schedules || []).some(x => String(x.listingId || x.listing_id) === id && ['Pending Approval', 'Confirmed'].includes(x.status))) return 'It has an inspection request or a confirmed inspection.';
+    if (l.status === 'live' && l.reviewStatus === 'approved' && (l.workflowStatus === 'OCCUPIED' || l.occupied)) return 'It is occupied.';
+    return null;
+  }
+  function resolveDeleteTarget(title, role, listingId) {
+    const byId = listingId ? listings.find(l => String(l.id) === String(listingId)) : null;
+    return byId || listings.find(l => l.title === title && l.listedBy === role) || listings.find(l => l.title === title) || null;
+  }
+  let deleteListingId = null;
+  function openDeleteListingModal(title, role, listingId) {
+    const target = resolveDeleteTarget(title, role, listingId);
+    const reason = listingLockReason(target);
+    if (reason && target) {
+      const entryRole = role === 'agent' ? 'agent' : 'landlord';
+      if (target.remoteId != null && window.confirm('This listing is locked. ' + reason + '\n\nYou cannot delete it. Do you want to ask MainTown to remove it?')) {
+        RemoteFeed.requestRemoval(target, getCurrentUserDisplayName(), entryRole, reason).then(r => {
+          if (r && r.result === 'already') showToast('You already asked MainTown to remove this listing. We will tell you the outcome.');
+          else if (r && r.result === 'requested') { target.removalRequested = true; saveListings(); showToast('Removal request sent to MainTown.'); }
+          else showToast('Could not send the request. Please try again.');
+        }).catch(() => showToast('Could not reach MainTown. Check your connection and try again.'));
+      } else if (target.remoteId == null) showToast('This listing is locked. ' + reason);
       return;
     }
     deleteListingTitle = title;
     deleteListingRole = role;
+    deleteListingId = target ? String(target.id) : (listingId || null);
     document.getElementById('del-listing-title').textContent = title;
     deleteListingModal.classList.add('open');
     if (window.lucide) lucide.createIcons();
@@ -20629,33 +20692,38 @@ This voucher is auto-generated and serves as proof of settlement.`;
 
   document.getElementById('del-listing-confirm-btn').addEventListener('click', () => {
     if (!deleteListingTitle || !deleteListingRole) { deleteListingModal.classList.remove('open'); return; }
-    deleteListingByTitle(deleteListingTitle, deleteListingRole);
+    deleteListingExact(deleteListingTitle, deleteListingRole, deleteListingId);
     deleteListingModal.classList.remove('open');
   });
 
-  function deleteListingByTitle(title, role) {
-    // Remove from the shared tenant-facing feed & persist.
-    const idx = listings.findIndex(l => l.title === title && l.listedBy === role);
-    if (idx !== -1) listings.splice(idx, 1);
+  // Deletes ONE listing (by id). Two listings can share a title, so the title alone must never decide.
+  async function deleteListingExact(title, role, listingId) {
+    const target = resolveDeleteTarget(title, role, listingId);
+    if (target && target.remoteId != null) {
+      try {
+        const r = await RemoteFeed.removeRemote(target, getCurrentUserDisplayName(), role);
+        if (r && r.result === 'locked') { showToast('This listing is locked. ' + (r.reason || 'It is in progress.') + ' You can ask MainTown to remove it.'); return; }
+      } catch (e) { showToast('Could not reach MainTown to delete this listing. Check your connection and try again.'); return; }
+    }
+    const lid = target ? String(target.id) : (listingId ? String(listingId) : null);
+    if (target) { const idx = listings.indexOf(target); if (idx !== -1) listings.splice(idx, 1); }
     saveListings();
-
-    // Remove from the Host's own management list.
+    const dropOne = (arr, match) => { const i = arr.findIndex(match); if (i !== -1) arr.splice(i, 1); };
     if (role === 'landlord') {
-      landlordProperties = landlordProperties.filter(p => p.title !== title);
+      dropOne(landlordProperties, p => lid && p.listingId != null ? String(p.listingId) === lid : p.title === title);
       renderLandlordList();
     } else if (role === 'agent') {
-      agentListings = agentListings.filter(l => l.title !== title);
+      dropOne(agentListings, a => lid && a.listingId != null ? String(a.listingId) === lid : a.title === title);
       renderAgentListings();
     }
     saveListings();
-
-    // Re-render the live Tenant Search Feed if it's currently visible.
     if (!document.getElementById('tenant-view').classList.contains('hidden')) {
       if (currentListingType === 'land') renderLandFeed(); else renderTenantFeed(currentCurrency);
     }
     window.dispatchEvent(new Event('maintown_state_updated'));
     showToast(`"${title}" has been deleted`);
   }
+  function deleteListingByTitle(title, role) { return deleteListingExact(title, role, null); }
 
   let s5PendingPhotoCount = 0;
   let s5PendingHasVideo = false;
