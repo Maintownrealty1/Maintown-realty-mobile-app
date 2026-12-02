@@ -12579,6 +12579,25 @@ This voucher is auto-generated and serves as proof of settlement.`;
   // (photoKeys / videoKey); fresh blob URLs are rebuilt from IndexedDB on
   // load and applied to each listing's photos / img / videoUrl.
   // ==================================================================
+  // Phone photos are read fully into memory and shrunk to a JPEG (max 2000 px) BEFORE they are kept. A File picked on Android
+  // is only a pointer to the gallery; saving that pointer can silently fail, and camera photos are huge.
+  async function mtPrepPhoto(file) {
+    try {
+      const buf = await file.arrayBuffer();
+      let blob = new Blob([buf], { type: file.type || 'image/jpeg' });
+      if (window.createImageBitmap) {
+        try {
+          const bmp = await createImageBitmap(blob);
+          const sc = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+          const cv = document.createElement('canvas'); cv.width = Math.round(bmp.width * sc); cv.height = Math.round(bmp.height * sc);
+          cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+          const out = await new Promise(res => cv.toBlob(res, 'image/jpeg', 0.85));
+          if (out && out.size) blob = out;
+        } catch (e) { /* keep the in-memory copy */ }
+      }
+      return blob;
+    } catch (e) { return file; }
+  }
   const MediaStore = (function () {
     const DB_NAME = 'mtr_media', STORE = 'files';
     const urlCache = new Map(); // key -> blob: URL valid for this page session
@@ -13287,8 +13306,12 @@ This voucher is auto-generated and serves as proof of settlement.`;
     function requestRemoval(l, host, role, reason) {
       return removalRpc('host_request_removal', { p_id: String(l.remoteId), p_ref: refOf(l), p_host: host || null, p_role: role || null, p_reason: reason || null });
     }
+    function withdrawReview(entry, l, host, role) {
+      const ref = (l && (l.prototypeRef || refOf(l))) || (entry && entry.id != null ? String(entry.id) : '');
+      return removalRpc('host_withdraw_review', { p_ref: String(ref || ''), p_key: (entry && entry.legalReviewKey) || '', p_title: (l && l.title) || (entry && entry.title) || null, p_location: (l && l.location) || null, p_host: host || null, p_role: role || null });
+    }
     function removalOutcomes(ids) { return removalRpc('my_removal_status', { p_ids: ids.map(String) }); }
-    return { start, tick, pull, pushPending, onLocalSave, config: CFG, refOf, removeRemote, requestRemoval, removalOutcomes };
+    return { start, tick, pull, pushPending, onLocalSave, config: CFG, refOf, removeRemote, requestRemoval, removalOutcomes, withdrawReview };
   })();
   window.MainTownRemoteFeed = RemoteFeed; // handy for debugging: MainTownRemoteFeed.tick()
 
@@ -20715,6 +20738,13 @@ This voucher is auto-generated and serves as proof of settlement.`;
       } catch (e) { showToast('Could not reach MainTown to delete this listing. Check your connection and try again.'); return; }
     }
     const lid = target ? String(target.id) : (listingId ? String(listingId) : null);
+    // Still with Legal or waiting for the landlord: close its review and tell admin it was withdrawn.
+    try {
+      const ent = (role === 'agent' ? agentListings : []).find(a => a && String(a.listingId) === lid) || null;
+      const ld = target || (ent && ent.listingData) || null;
+      if (target ? target.remoteId == null : true) RemoteFeed.withdrawReview(ent, ld, getCurrentUserDisplayName(), role).catch(() => {});
+      else if (ent && ent.legalReviewKey) RemoteFeed.withdrawReview(ent, ld, getCurrentUserDisplayName(), role).catch(() => {});
+    } catch (e) {}
     if (target) { const idx = listings.indexOf(target); if (idx !== -1) listings.splice(idx, 1); }
     saveListings();
     const dropOne = (arr, match) => { const i = arr.findIndex(match); if (i !== -1) arr.splice(i, 1); };
@@ -20796,13 +20826,21 @@ This voucher is auto-generated and serves as proof of settlement.`;
   });
 
   document.getElementById('s5-photo-upload').addEventListener('click', () => document.getElementById('s5-photo-file').click());
+  let s5PhotoReady = Promise.resolve();
   document.getElementById('s5-photo-file').addEventListener('change', (e) => {
     const box = document.getElementById('s5-photo-upload');
     const label = document.getElementById('s5-photo-upload-label');
-    s5PendingPhotoCount = e.target.files.length;
-    s5PendingPhotoKeys = Array.from(e.target.files).map(() => MediaStore.newKey('photo'));
-    s5PendingPhotoUrls = Array.from(e.target.files).map((f, i) => MediaStore.store(s5PendingPhotoKeys[i], f));
-    if (e.target.files.length) { box.classList.add('has-file'); label.textContent = `${e.target.files.length} photo(s) selected`; }
+    const files = Array.from(e.target.files);
+    s5PendingPhotoCount = files.length;
+    s5PendingPhotoKeys = files.map(() => MediaStore.newKey('photo'));
+    s5PendingPhotoUrls = [];
+    if (files.length) { box.classList.add('has-file'); label.textContent = `${files.length} photo(s) selected`; }
+    const keys = s5PendingPhotoKeys;
+    s5PhotoReady = (async () => {
+      const urls = [];
+      for (let i = 0; i < files.length; i++) urls.push(MediaStore.store(keys[i], await mtPrepPhoto(files[i])));
+      if (s5PendingPhotoKeys === keys) s5PendingPhotoUrls = urls;
+    })().catch(() => {});
   });
   document.getElementById('s5-video-upload').addEventListener('click', () => document.getElementById('s5-video-file').click());
   document.getElementById('s5-video-file').addEventListener('change', (e) => {
@@ -21757,6 +21795,7 @@ This voucher is auto-generated and serves as proof of settlement.`;
   document.getElementById('s5-listing-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     if (mtKycGuard()) return;
+    try { await s5PhotoReady; } catch (err) {}   // photos are still being prepared
     const title = document.getElementById('s5-listing-title').value.trim();
     const address = document.getElementById('s5-listing-address').value.trim();
     const cityId = document.getElementById('s5-listing-city').value;
@@ -30955,6 +30994,19 @@ available in the Post-Lease Hub and this chat thread.`
       if (!b && doc.fileUrl) { try { b = await (await fetch(doc.fileUrl)).blob(); } catch (e) {} }
       return b;
     }
+    // Resize big phone photos to at most 2000 px (JPEG) before they are sent. Falls back to the original.
+    async function shrinkPhoto(blob) {
+      try {
+        if (!window.createImageBitmap) return blob;
+        const bmp = await createImageBitmap(blob);
+        const scale = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+        if (scale === 1 && blob.size < 3 * 1024 * 1024 && /^image\/(jpeg|png|webp)$/.test(blob.type)) return blob;
+        const cv = document.createElement('canvas'); cv.width = Math.round(bmp.width * scale); cv.height = Math.round(bmp.height * scale);
+        cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+        const out = await new Promise(res => cv.toBlob(res, 'image/jpeg', 0.85));
+        return out && out.size ? out : blob;
+      } catch (e) { return blob; }
+    }
     // Small visual fingerprint (difference hash) so Legal can spot the same photo used by two different landlords.
     async function dHash(blob) {
       try {
@@ -30982,16 +31034,20 @@ available in the Post-Lease Hub and this chat thread.`
       // Photos and walkthrough video travel with the documents so Legal can review them (best effort: never blocks the documents).
       const ld = entry.listingData || {};
       let pn = 0;
+      const photoErrors = [];
       for (const k of (Array.isArray(ld.photoKeys) ? ld.photoKeys : []).slice(0, 10)) {
         try {
-          const b = await MediaStore.getBlob(k);
-          if (!b || !b.size || b.size > MAX_BYTES) continue;
-          const m = mimeOf(b, ''); if (!OK_MIME.includes(m) || m === 'application/pdf') continue;
+          let b = await MediaStore.getBlob(k);
+          if (!b || !b.size) { photoErrors.push('a photo could not be read from the phone'); continue; }
+          b = await shrinkPhoto(b);   // phone cameras make 5 to 15 MB photos; Legal only needs a clear copy
+          if (b.size > MAX_BYTES) { photoErrors.push('a photo is still over 10 MB'); continue; }
+          let m = mimeOf(b, ''); if (!m || m === 'application/octet-stream') m = 'image/jpeg';
+          if (!OK_MIME.includes(m) || m === 'application/pdf') { photoErrors.push('a photo is not JPG, PNG or WEBP (' + (m || 'unknown') + ')'); continue; }
           pn++;
           const path = 'property/' + safe(entry.id) + '/' + key + '/photo-' + pn + '.' + (m.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
           await upload(path, b, m);
           out.push({ kind: 'photo', label: 'Photo ' + pn, path, mime: m, size: b.size, hash: await dHash(b) });
-        } catch (e) { console.warn('[MainTown] photo for Legal skipped', e && e.message); }
+        } catch (e) { photoErrors.push('a photo failed to upload (' + String((e && e.message) || e).slice(0, 80) + ')'); console.warn('[MainTown] photo for Legal skipped', e && e.message); }
       }
       if (ld.videoKey) {
         try {
@@ -31014,6 +31070,7 @@ available in the Post-Lease Hub and this chat thread.`
           listed_by: entry.agentName ? { role: 'agent', name: entry.agentName, id: entry.agentId || null, phone: ag.phone || null, email: ag.email || null } : { role: 'landlord', name: null },
           landlord: { name: ow.legalName || ow.name || entry.landlordName || null, id: entry.ownerId || null, phone: ow.phone || entry.landlordPhone || null, email: ow.email || entry.landlordEmail || null },
           landlord_approved_at: new Date().toISOString(), address: entry.address || null,
+          photo_errors: photoErrors.length ? photoErrors : null,
           payout: entry.payoutCheck || null,
           verified_property: entry.verifiedProperty || null   // set when the title document was already approved for this address
         });
