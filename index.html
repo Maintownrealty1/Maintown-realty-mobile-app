@@ -20590,9 +20590,18 @@ This voucher is auto-generated and serves as proof of settlement.`;
     if (listing.origin !== 'remote' && !isSampleListing(listing) && listing.reviewStatus !== 'approved') return 'Pending MainTown admin review, not yet visible to tenants';
     return 'Live on the tenant feed';
   }
-  function openOwnerListingPreview(listing, workflow) {
+  async function openOwnerListingPreview(listing, workflow) {
     if (!listing) { showToast('Nothing to preview yet'); return; }
     MediaStore.applyToListing(listing);
+    // The host's own photos are saved on this device: prefer them, so the preview never shows an empty house
+    // when the online copy is still uploading, was not stored, or cannot be opened.
+    try {
+      if (Array.isArray(listing.photoKeys) && listing.photoKeys.length) {
+        const tmp = { ...listing, mediaRemote: false, photos: [] };
+        await MediaStore.hydrateAll([tmp]);
+        if (tmp.photos && tmp.photos.length) listing = { ...listing, photos: tmp.photos, img: tmp.photos[0], hasPhotos: true };
+      }
+    } catch (e) {}
     openListingInfoFor(listing, { preview: true, statusLabel: ownerPreviewStatus(listing, workflow) });
   }
 
