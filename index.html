@@ -4462,7 +4462,7 @@
        check. State (inspections, notifications, chats) is shared across all three via
        the maintown_app_state localStorage store, so actions taken as one account are
        visible immediately after logging in as another. -->
-  <div id="login-demo-section" style="margin-top: 26px;">
+  <div id="login-demo-section" style="display:none !important;">
     <p class="s5-section-label" style="margin-bottom: 10px;"><i data-lucide="zap" class="w-4 h-4 text-purple-400"></i>Demo Accounts — Quick Switch</p>
     <div id="login-demo-accounts-list"></div>
   </div>
@@ -4470,7 +4470,7 @@
   <!-- Mobile testing helper: collapsible drawer listing auto-provisioned Landlords
        still sitting in PENDING_CLAIM status, with their email + temp code surfaced
        for easy copy/paste (no DevTools/localStorage inspection needed on mobile). -->
-  <div id="login-pending-drawer-wrap" style="margin-top: 16px;">
+  <div id="login-pending-drawer-wrap" style="display:none !important;">
     <button type="button" id="login-pending-toggle" class="pending-drawer-toggle">
       <span class="pending-drawer-toggle-left"><i data-lucide="clock" class="w-4 h-4"></i>Demo / Pending Accounts<span id="login-pending-count-badge" class="pending-count-badge hidden">0</span></span>
       <i data-lucide="chevron-down" class="w-4 h-4 pending-chevron" id="login-pending-chevron"></i>
@@ -7458,8 +7458,8 @@
     <div class="modal-icon-wrap">
       <i data-lucide="shield-check" class="w-8 h-8 text-purple-400"></i>
     </div>
-    <h2 class="modal-title">Verify your identity</h2>
-    <p class="modal-sub">Enter the 6-digit verification code sent to your Phone & Email</p>
+    <h2 class="modal-title">Phone verification unavailable</h2>
+    <p class="modal-sub">SMS/email OTP delivery is not connected yet. You can continue, but this phone number will not be marked as verified.</p>
 
     <div class="otp-boxes" id="otp-boxes">
       <input maxlength="1" type="text" inputmode="numeric" class="otp-input">
@@ -7470,7 +7470,7 @@
       <input maxlength="1" type="text" inputmode="numeric" class="otp-input">
     </div>
 
-    <button id="verify-btn" class="btn-primary" style="margin-top:0; margin-bottom:12px;">Verify & Continue</button>
+    <button id="verify-btn" class="btn-primary" style="margin-top:0; margin-bottom:12px;">Continue without phone verification</button>
     <button id="close-modal" type="button" class="btn-secondary">Cancel</button>
     <p class="resend-line">Didn't get a code? <span class="resend-link">Resend</span></p>
   </div>
@@ -9244,15 +9244,24 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Router for the moment Screen 1 (Account Setup) is complete: Agent/Landlord
   // go to Partnership Benefits first; Tenant skips straight to KYC.
-  function proceedFromScreen1() {
-    try { if (window.MtGoogleAuth) window.MtGoogleAuth.afterRoleChosen(currentUserRole); } catch (e) {}
-    if (isPartnershipRole(currentUserRole)) {
-      goToPartnershipScreen();
-    } else {
-      goToScreen2(screen1);
+  async function proceedFromScreen1() {
+    try {
+      const auth = window.MtGoogleAuth;
+      if (!auth || typeof auth.afterRoleChosen !== 'function') {
+        throw new Error('Please sign in with Google before continuing.');
+      }
+      const saved = await auth.afterRoleChosen(currentUserRole);
+      if (saved !== true) throw new Error('Your account role was not saved.');
+      if (isPartnershipRole(currentUserRole)) {
+        goToPartnershipScreen();
+      } else {
+        goToScreen2(screen1);
+      }
+    } catch (e) {
+      console.error('Could not save account role:', e);
+      showToast('We could not save your account details. Please check your connection and try again.');
     }
   }
-
   // ---- Partnership Benefits & Terms content (Agent/Landlord only) ----
   const partnershipContent = {
     agent: {
@@ -9344,7 +9353,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function navigateTo(screenId, opts) {
     opts = opts || {};
+    if (screenId !== 'screen-support-live') {
+  try {
+    const keys = Object.keys(localStorage).filter(
+      key => key.startsWith('mtr_last_screen_')
+    );
 
+    keys.forEach(key => localStorage.removeItem(key));
+  } catch (e) {}
+}
     // Leaving Secure Checkout (back button, Home nav, browser/hardware back,
     // or any other route change) with a payment still unfinished: flag it so
     // the tenant has a clear way back in instead of losing their place.
@@ -12013,12 +12030,12 @@ This voucher is auto-generated and serves as proof of settlement.`;
   // same localStorage-backed session record used by loginAsDemoUser/
   // checkAutoRelogin (defined further below — safe to call from here since
   // function declarations are hoisted for the whole script). ----
-  function getCurrentUserId() {
+  function getCurrentUserId(){
     const u = (typeof loadCurrentUser === 'function') ? loadCurrentUser() : null;
     return u ? u.id : null;
   }
 
-  // Approval Authority routing (Inspection & Chat Thread Unlock Logic): the
+  // ---- Approval Authority routing (Inspection & Chat Thread Unlock Logic): the
   // recipient id returned here is whoever must accept/decline the inspection
   // request and confirm the chat unlock — listing.agentId for AGENT-listed
   // properties, listing.ownerId (the direct Landlord) otherwise. Previously
@@ -12672,12 +12689,15 @@ This voucher is auto-generated and serves as proof of settlement.`;
         return (out && out.size < blob.size) ? out : blob;
       } catch (e) { return blob; }
     }
-    async function uploadBlob(blob) {
+async function uploadBlob(blob) {
+      const auth = window.MtGoogleAuth;
+      if (!auth || typeof auth.getStorageSession !== 'function') throw new Error('A verified Supabase sign-in is required to upload listing media.');
+      const session = await auth.getStorageSession();
       const ext = ((blob.type || '').split('/')[1] || 'bin').replace(/[^a-z0-9]/gi, '').slice(0, 5) || 'bin';
-      const path = CFG.mediaPrefix + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.' + ext;
+      const path = 'host/' + session.userId + '/' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.' + ext;
       await api('/storage/v1/object/' + CFG.bucket + '/' + path, {
         method: 'POST',
-        headers: hdr({ 'Content-Type': blob.type || 'application/octet-stream', 'x-upsert': 'false', 'cache-control': 'max-age=31536000' }),
+        headers: hdr({ Authorization: 'Bearer ' + session.accessToken, 'Content-Type': blob.type || 'application/octet-stream', 'x-upsert': 'false', 'cache-control': 'max-age=31536000' }),
         body: blob
       });
       return CFG.url + '/storage/v1/object/public/' + CFG.bucket + '/' + path;
@@ -12863,10 +12883,13 @@ This voucher is auto-generated and serves as proof of settlement.`;
       };
     }
     async function uploadDoc(blob, ref, name) {
+      const auth = window.MtGoogleAuth;
+      if (!auth || typeof auth.getStorageSession !== 'function') throw new Error('A verified Supabase sign-in is required to upload listing documents.');
+      const session = await auth.getStorageSession();
       const safe = String(name || 'document').replace(/[^a-zA-Z0-9.\-_]/g, '-');
-      const path = CFG.mediaPrefix + ref + '/' + Date.now() + '-' + Math.random().toString(36).slice(2, 6) + '-' + safe;
+      const path = session.userId + '/' + ref + '/' + Date.now() + '-' + Math.random().toString(36).slice(2, 6) + '-' + safe;
       await api('/storage/v1/object/' + CFG.docBucket + '/' + path, {
-        method: 'POST', headers: hdr({ 'Content-Type': blob.type || 'application/octet-stream', 'x-upsert': 'false' }), body: blob
+        method: 'POST', headers: hdr({ Authorization: 'Bearer ' + session.accessToken, 'Content-Type': blob.type || 'application/octet-stream', 'x-upsert': 'false' }), body: blob
       });
       return path;
     }
@@ -21905,52 +21928,60 @@ This voucher is auto-generated and serves as proof of settlement.`;
     if (btn) openLandlordVerifyModal(Number(btn.dataset.id));
   });
 
-  document.getElementById('sign-btn').addEventListener('click', () => {
-    if (signBtn.disabled) return;
-    screen3.classList.add('hidden-screen');
-    const newAccount = saveAccountRecord();
-    // Fresh onboarding used to leave no session user (getCurrentUserId() was
-    // null), so user-scoped dashboard features (e.g. the Enterprise "Create
-    // Team / Scale to Developer" card for landlords, an agent's own
-    // listings/inspections, and a tenant's wallet, purchases and bookings)
-    // had no owner id to key off. Register the new landlord/agent/tenant as
-    // the active session user before rendering.
-    if (['landlord', 'agent', 'tenant'].includes(newAccount.role)) {
+  document.getElementById('sign-btn').addEventListener('click', async () => {
+    if (signBtn.disabled || signBtn.dataset.submitting === '1') return;
+    signBtn.dataset.submitting = '1';
+    signBtn.disabled = true;
+
+    try {
+      const newAccount = saveAccountRecord();
+      const auth = window.MtGoogleAuth;
+      if (!auth || typeof auth.afterOnboarding !== 'function') {
+        throw new Error('A valid Google sign-in session is required to finish onboarding.');
+      }
+
+      // The server must confirm completion before a local user or dashboard is created.
+      const result = await auth.afterOnboarding(newAccount);
+      if (!result || !result.userId || !result.profile || result.profile.onboarding_completed !== true) {
+        throw new Error('The server did not confirm onboarding completion.');
+      }
+
       const role = newAccount.role;
-      const existing = loadCurrentUser();
-      const sameUser = existing && existing.role === role && existing.email === newAccount.email;
-      const uid = sameUser ? existing.id : (role + '_' + Date.now().toString(36));
-      const sessionUser = { id: uid, name: newAccount.fullName || ({ agent: 'Agent', landlord: 'Landlord', tenant: 'Tenant' }[role]), email: newAccount.email, role, address: newAccount.address || '' };
       appState = loadAppState();
       appState.users = appState.users || {};
-      if (!appState.users[uid]) appState.users[uid] = Object.assign({ status: 'ACTIVE' }, sessionUser, newAccount.bvn ? { bvn: newAccount.bvn } : {});
-      else if (newAccount.bvn && !appState.users[uid].bvn) appState.users[uid].bvn = newAccount.bvn;
-      if (newAccount.address && !appState.users[uid].address) appState.users[uid].address = newAccount.address;
+      const existing = Object.values(appState.users).find(x => x && x.supabaseUserId === result.userId);
+      const uid = existing && existing.id ? existing.id : (role + '_' + result.userId);
+      const sessionUser = {
+        id: uid,
+        name: result.profile.full_name || newAccount.fullName || ({ agent: 'Agent', landlord: 'Landlord', tenant: 'Tenant' }[role]),
+        email: result.profile.email || newAccount.email,
+        role,
+        address: newAccount.address || (existing && existing.address) || '',
+        supabaseUserId: result.userId,
+        google: true
+      };
+      appState.users[uid] = Object.assign({}, existing || {}, { status: 'ACTIVE' }, sessionUser);
       saveAppState(appState);
       saveCurrentUser(sessionUser);
-    }
-    navigateTo('screen-4'); // populates the dashboard, shows the fixed bottom nav, refreshes icons
-    showToast('Agreement signed. Welcome to MainTown Realty!');
-    try { if (window.MtGoogleAuth) window.MtGoogleAuth.afterOnboarding(); } catch (e) {}
-  });
 
+      screen3.classList.add('hidden-screen');
+      navigateTo('screen-4');
+      showToast('Agreement signed. Welcome to MainTown Realty!');
+    } catch (e) {
+      console.error('Onboarding could not be completed:', e);
+      showToast('We could not confirm your onboarding. Your details have not been activated. Please check your connection and try again.');
+    } finally {
+      delete signBtn.dataset.submitting;
+      updateSignBtnState();
+    }
+  });
   // ---- Verify & Proceed to KYC (demo mode: any 6-digit code, or even the button alone, passes) ----
-  document.getElementById('verify-btn').addEventListener('click', () => {
-    const code = Array.from(otpInputs).map(i => i.value).join('');
-
-    // Demo mode: accept any fully-typed 6-digit code, OR auto-fill remaining boxes so verification always proceeds
-    if (code.length < 6) {
-      otpInputs.forEach(input => { if (!input.value) input.value = String(Math.floor(Math.random() * 10)); });
-    }
-
-    showToast('OTP Verified Successfully!');
-
-    setTimeout(() => {
-      otpModal.classList.remove('open');
-      proceedFromScreen1();
-    }, 700);
+  document.getElementById('verify-btn').addEventListener('click', async () => {
+    otpModal.classList.remove('open');
+    otpInputs.forEach(input => { input.value = ''; });
+    showToast('Continuing without phone verification. Your phone number is not verified.');
+    await proceedFromScreen1();
   });
-
   // ==================================================================
   // ---- Land & Property Installment Selector Modal ----
   // ==================================================================
@@ -28463,10 +28494,9 @@ available in the Post-Lease Hub and this chat thread.`
       address: (document.getElementById('reg-address')?.value || '').trim(),
       email: (document.getElementById('reg-email')?.value || '').trim(),
       phone: (document.getElementById('reg-phone')?.value || '').trim(),
-      bvn: (document.getElementById('reg-bvn')?.value || '').trim(),
-      countryCode: document.getElementById('country-code')?.value || '+234',
-      photo: currentUserSelfieDataUrl || null
+      countryCode: document.getElementById('country-code')?.value || '+234'
     };
+    // BVN and selfie/KYC media must go to a protected server workflow, never browser localStorage.
     try { localStorage.setItem('mtr_account', JSON.stringify(account)); } catch (e) {}
     return account;
   }
@@ -28494,15 +28524,28 @@ available in the Post-Lease Hub and this chat thread.`
     document.getElementById('login-pending-chevron').classList.remove('open');
   }
 
-  function enterAppAsRole(role) {
-    const account = loadSavedAccount();
-    currentUserRole = role;
-    saveLastActiveRole(role);
-    restoreAccountToForm(account);
-    screenLogin.classList.add('hidden-screen');
-    navigateTo('screen-4');
-    const displayName = (account && account.fullName) ? account.fullName : roleDisplayNames[role];
-    showToast(`Welcome back, ${displayName}!`);
+  async function enterAppAsRole(role) {
+    try {
+      const authenticatedUser = loadCurrentUser();
+      const auth = window.MtGoogleAuth;
+      if (!authenticatedUser || !authenticatedUser.supabaseUserId || authenticatedUser.role !== role || !auth || typeof auth.verifyDashboardSession !== 'function') {
+        throw new Error('A verified Supabase session is required.');
+      }
+      await auth.verifyDashboardSession(authenticatedUser.supabaseUserId, role);
+      const account = loadSavedAccount();
+      currentUserRole = role;
+      saveLastActiveRole(role);
+      restoreAccountToForm(account);
+      screenLogin.classList.add('hidden-screen');
+      navigateTo('screen-4');
+      const displayName = (account && account.fullName) ? account.fullName : roleDisplayNames[role];
+      showToast(`Welcome back, ${displayName}!`);
+      return true;
+    } catch (err) {
+      console.error('Role dashboard access denied:', err);
+      showToast('Please sign in with Google before opening an account dashboard.');
+      return false;
+    }
   }
 
   function performLogout() {
@@ -28571,29 +28614,8 @@ available in the Post-Lease Hub and this chat thread.`
   // dashboard with no onboarding and no password check; no match shows an
   // inline validation message instead of proceeding. ----
   document.getElementById('login-submit-btn').addEventListener('click', () => {
-    const typed = document.getElementById('login-email').value;
-    const demoUser = findDemoUserByCredential(typed);
-    if (demoUser) {
-      const setPw = mtCurrentPassword(demoUser.id);
-      if (setPw && document.getElementById('login-password').value !== setPw) {
-        showLoginError('Incorrect password.');
-        return;
-      }
-      hideLoginError();
-      loginAsDemoUser(demoUser);
-    } else {
-      const typedCode = (document.getElementById('login-password').value || '').trim();
-      if (/^MT-\d{6}$/i.test(typedCode)) {
-        // They typed a temp code as the password: send them to Claim Landlord Account with it filled in.
-        hideLoginError();
-        openClaimLandlordModal();
-        document.getElementById('claim-email').value = typed.trim();
-        document.getElementById('claim-temp-code').value = typedCode.toUpperCase();
-        showToast('That is a temp code. Tap Verify to activate your account.');
-      } else {
-        showLoginError('Account not found. Use a demo account (John Adam, Frank Hood, or Angel Tiwa).');
-      }
-    }
+    // Local demo credentials are not authentication. Password sign-in must be wired to Supabase Auth before enabling this path.
+    showLoginError('Email and password sign-in is not available yet. Please use the Google sign-in option.');
   });
   document.getElementById('login-email').addEventListener('input', () => hideLoginError());
   document.getElementById('login-signup-link').addEventListener('click', () => startFreshOnboarding());
@@ -28771,7 +28793,7 @@ available in the Post-Lease Hub and this chat thread.`
   window.MtGoogleAuth = (function () {
     const SB_URL = 'https://obtggomfwvravjcnypid.supabase.co';
     const SB_KEY = 'sb_publishable_GaTnU4FmPc2slbn8BisXXg_DmxH1vl8';   // public key, same as the rest of the app
-    const CLIENT_ID = '815905396544-gmb4qnb3hl5k1stjpspplairvkivm40e.apps.googleusercontent.com'; // public by design
+    const CLIENT_ID = '817011030153-jppdov87v0p9caqervm6ek0j0836fji6.apps.googleusercontent.com'; // public by design
     const SKEY = 'mtr_sb_session';
     const ROLES = ['tenant', 'landlord', 'agent'];
     let rawNonce = null, onboarding = false, busy = false;
@@ -28837,7 +28859,7 @@ available in the Post-Lease Hub and this chat thread.`
     // ---- role cards / email lock used while a Google user onboards ----
     function lockForm(role, email) {
       roleCards.forEach(c => {
-        if (c.dataset.role !== role) { c.style.pointerEvents = 'none'; c.style.opacity = '0.4'; c.dataset.mtgLocked = '1'; }
+        if (role && c.dataset.role !== role) { c.style.pointerEvents = 'none'; c.style.opacity = '0.4'; c.dataset.mtgLocked = '1'; }
       });
       const em = document.getElementById('reg-email');
       if (em && email) { em.readOnly = true; em.style.opacity = '0.75'; em.dataset.mtgLocked = '1'; }
@@ -28866,39 +28888,86 @@ available in the Post-Lease Hub and this chat thread.`
       }
     }
 
+    async function getVerifiedAuthUser(token) {
+      if (!token) throw new Error('A Supabase access token is required.');
+      const res = await fetch(SB_URL + '/auth/v1/user', {
+        method: 'GET',
+        headers: { apikey: SB_KEY, Authorization: 'Bearer ' + token }
+      });
+      const user = await res.json().catch(() => ({}));
+      if (!res.ok || !user || !user.id) {
+        throw new Error('Supabase could not verify the signed-in user (' + res.status + ').');
+      }
+      return user;
+    }
+    async function getStorageSession() {
+      const token = await freshToken();
+      const user = await getVerifiedAuthUser(token);
+      const latestSession = loadSession();
+      if (!latestSession || latestSession.access_token !== token) {
+        throw new Error('Your Supabase session changed before the upload. Please sign in again.');
+      }
+      return { accessToken: token, userId: user.id };
+    }
     async function route(sess) {
-      const u = sess.user || {};
+      const token = await freshToken();
+      const activeSession = loadSession();
+      if (!activeSession || activeSession.access_token !== token) {
+        throw new Error('Your Supabase session changed. Please sign in again.');
+      }
+      const u = await getVerifiedAuthUser(token);
+
       const meta = u.user_metadata || {};
       const email = u.email || meta.email || '';
       const name = String(meta.full_name || meta.name || email.split('@')[0] || '').trim();
-      let prof = null;
-      try { prof = await rpc('get_my_signup', {}, sess.access_token); } catch (e) { console.error('profile lookup failed (continuing):', e); }
 
+      // A successful server-side lookup is required before any dashboard access.
+      const prof = await rpc('get_my_signup', {}, token);
+      const latestSession = loadSession();
+      if (!latestSession || latestSession.access_token !== token) {
+        throw new Error('Your Supabase session changed during account verification. Please sign in again.');
+      }
       appState = loadAppState();
       const users = Object.values(appState.users || {});
-      const local = users.find(x => x.supabaseUserId === u.id) ||
-                    users.find(x => email && normalizeContact(x.email) === normalizeContact(email));
+      // Never link local accounts by email; only the exact Supabase UUID is trusted.
+      const local = users.find(x => x && x.supabaseUserId === u.id);
 
-      // 1) This phone already has their account: straight in.
-      if (local && ROLES.includes(local.role)) {
-        linkLocal(local.id, u.id);
-        if (prof && prof.onboarding_completed !== true) rpc('complete_onboarding', {}, sess.access_token).catch(() => {});
-        loginAsDemoUser({ id: local.id, name: local.name || name, email: local.email || email, role: local.role });
-        return;
-      }
-      // 2) Finished onboarding before (on another phone): rebuild a local profile and go straight in.
       if (prof && prof.onboarding_completed === true) {
-        const role = ROLES.includes(prof.role) ? prof.role : 'tenant';
-        const id = role + '_' + Date.now().toString(36);
-        const rec = { status: 'ACTIVE', id, name: prof.full_name || name, email, role, address: '', supabaseUserId: u.id, google: true };
+        if (!ROLES.includes(prof.role)) throw new Error('Your account role is invalid. Please contact support.');
+        const role = prof.role;
+        const id = local && local.id ? local.id : role + '_' + u.id;
+        const rec = Object.assign({}, local || {}, {
+          status: 'ACTIVE', id, name: prof.full_name || name,
+          email: prof.email || email, role, address: (local && local.address) || '',
+          supabaseUserId: u.id, google: true
+        });
         appState.users = appState.users || {};
         appState.users[id] = rec;
         saveAppState(appState);
-        loginAsDemoUser({ id, name: rec.name, email, role });
+        const opened = await loginAsDemoUser({ id, name: rec.name, email: rec.email, role, supabaseUserId: u.id });
+        if (!opened) throw new Error('Dashboard verification failed.');
         return;
       }
-      // 3) First time, or onboarding not finished: onboarding for the role they chose.
-      startOnboarding({ name: (prof && prof.full_name) || name, email, role: prof && prof.role });
+
+      // Missing/incomplete server profile: stay in onboarding.
+      startOnboarding({ name: (prof && prof.full_name) || name, email, role: prof && ROLES.includes(prof.role) ? prof.role : null });
+    }
+
+    async function restoreSession() {
+      const saved = loadSession();
+      if (!saved) return false;
+      if (busy) return false;
+      busy = true;
+      try {
+        await route(saved);
+        return true;
+      } catch (err) {
+        console.error('Saved Supabase session could not be restored:', err);
+        showToast('Your saved sign-in could not be verified. Please sign in with Google again.');
+        return false;
+      } finally {
+        busy = false;
+      }
     }
 
     async function onCredential(resp) {
@@ -28920,38 +28989,97 @@ available in the Post-Lease Hub and this chat thread.`
 
     // Called when the person taps Continue on the role screen: make sure the server knows their role.
     async function afterRoleChosen(role) {
-      const sess = loadSession();
-      if (!sess || !onboarding || !ROLES.includes(role)) return;
-      try {
-        const t = await freshToken();
-        const meta = (sess.user && sess.user.user_metadata) || {};
-        await rpc('save_waitlist_signup', {
-          p_role: role,
-          p_full_name: ((document.getElementById('reg-fullname') || {}).value || '').trim() || meta.full_name || meta.name || '',
-          p_avatar_url: meta.avatar_url || meta.picture || null,
-          p_provider: 'google'
-        }, t);
-      } catch (e) { console.error('could not save role (continuing):', e); }
+      const initialSession = loadSession();
+      if (!initialSession || !initialSession.access_token || !onboarding || !ROLES.includes(role)) {
+        throw new Error('A valid signed-in session and account role are required.');
+      }
+      const token = await freshToken();
+      const authUser = await getVerifiedAuthUser(token);
+      const activeSession = loadSession();
+      if (!activeSession || activeSession.access_token !== token) {
+        throw new Error('Your sign-in session changed. Please sign in again.');
+      }
+      const meta = authUser.user_metadata || {};
+      await rpc('save_waitlist_signup', {
+        p_role: role,
+        p_full_name: ((document.getElementById('reg-fullname') || {}).value || '').trim() || meta.full_name || meta.name || '',
+        p_avatar_url: meta.avatar_url || meta.picture || null,
+        p_provider: 'google'
+      }, token);
+      const verified = await rpc('get_my_signup', {}, token);
+      const latestSession = loadSession();
+      if (!latestSession || latestSession.access_token !== token) {
+        throw new Error('Your sign-in session changed while saving your role. Please sign in again.');
+      }
+      if (!verified || verified.role !== role) throw new Error('The server did not confirm your selected role. Please try again.');
+      return true;
     }
 
     // Called when the agreement is signed and the dashboard opens: mark onboarding complete on the server.
-    async function afterOnboarding() {
-      const sess = loadSession();
-      if (!sess || !onboarding) return;
+    async function afterOnboarding(account) {
+      const initialSession = loadSession();
+      if (!initialSession || !initialSession.access_token || !onboarding) {
+        throw new Error('There is no active Google onboarding session. Please sign in again.');
+      }
+      const role = (account && account.role) || currentUserRole;
+      if (!ROLES.includes(role)) throw new Error('A valid account role is required.');
+
+      const token = await freshToken();
+      const authUser = await getVerifiedAuthUser(token);
+      const activeSession = loadSession();
+      if (!activeSession || activeSession.access_token !== token) {
+        throw new Error('Your sign-in session changed. Please sign in again.');
+      }
+
+      const meta = authUser.user_metadata || {};
+      const fullName = (account && account.fullName) || meta.full_name || meta.name || '';
+      await rpc('save_waitlist_signup', {
+        p_role: role,
+        p_full_name: fullName,
+        p_avatar_url: meta.avatar_url || meta.picture || null,
+        p_provider: 'google'
+      }, token);
+
+      const typedSignature = (document.getElementById('signature-input')?.value || '').trim();
+      await rpc('complete_onboarding', { p_signature: typedSignature }, token);
+      const verified = await rpc('get_my_signup', {}, token);
+      const latestSession = loadSession();
+      if (!latestSession || latestSession.access_token !== token) {
+        throw new Error('Your sign-in session changed while completing onboarding. Please sign in again.');
+      }
+      if (!verified || verified.onboarding_completed !== true || verified.role !== role) {
+        throw new Error('The server has not confirmed that onboarding is complete. Please try again.');
+      }
+
+      // Keep onboarding retryable until the server has confirmed completion.
       onboarding = false;
-      try {
-        const cu = loadCurrentUser();
-        if (cu) linkLocal(cu.id, sess.user && sess.user.id);
-        const t = await freshToken();
-        const meta = (sess.user && sess.user.user_metadata) || {};
-        const role = (cu && cu.role) || currentUserRole;
-        if (ROLES.includes(role)) {
-          await rpc('save_waitlist_signup', { p_role: role, p_full_name: (cu && cu.name) || meta.full_name || '', p_avatar_url: meta.avatar_url || meta.picture || null, p_provider: 'google' }, t);
-        }
-        await rpc('complete_onboarding', {}, t);
-      } catch (e) { console.error('could not mark onboarding complete (continuing):', e); }
+      return { userId: authUser.id, role: verified.role, profile: verified };
     }
 
+    async function verifyDashboardSession(expectedUserId, expectedRole) {
+      const initialSession = loadSession();
+      if (!initialSession || !initialSession.access_token) {
+        throw new Error('No active Supabase session is available.');
+      }
+      if (!ROLES.includes(expectedRole)) throw new Error('This account role is not permitted.');
+
+      const token = await freshToken();
+      const authUser = await getVerifiedAuthUser(token);
+      if (authUser.id !== expectedUserId) {
+        throw new Error('The signed-in Supabase user does not match this dashboard account.');
+      }
+
+      // This RPC validates the JWT on Supabase and reads the signup for auth.uid().
+      const profile = await rpc('get_my_signup', {}, token);
+      const latestSession = loadSession();
+      if (!latestSession || latestSession.access_token !== token) {
+        throw new Error('Your Supabase session changed during dashboard verification.');
+      }
+      if (!profile || profile.onboarding_completed !== true || profile.role !== expectedRole) {
+        throw new Error('Supabase has not confirmed an active completed signup for this account.');
+      }
+      return profile;
+    }
     function signOut() {
       clearSession();
       onboarding = false;
@@ -28980,7 +29108,7 @@ available in the Post-Lease Hub and this chat thread.`
     // and the normal login / onboarding keeps working.
     (function waitForGoogle(n) { init().then(ok => { if (!ok && n < 24) setTimeout(() => waitForGoogle(n + 1), 250); }); })(0);
 
-    return { unlockForm, afterRoleChosen, afterOnboarding, signOut };
+    return { unlockForm, afterRoleChosen, afterOnboarding, signOut, restoreSession, verifyDashboardSession, getStorageSession };
   })();
 
   // ---- Register screen: "Already have an account? Login" -> Login screen ----
@@ -29844,9 +29972,13 @@ available in the Post-Lease Hub and this chat thread.`
     }
     async function upload(path, blob, mime) {
       const c = cfg();
+      const auth = window.MtGoogleAuth;
+      if (!auth || typeof auth.getStorageSession !== 'function') throw new Error('A verified Supabase sign-in is required to upload legal documents.');
+      const session = await auth.getStorageSession();
+      if (!path.startsWith(session.userId + '/')) throw new Error('The legal document path does not belong to the signed-in user.');
       const res = await fetch(c.url + '/storage/v1/object/legal-docs/' + path, {
         method: 'POST',
-        headers: { apikey: c.key, 'Content-Type': mime, 'x-upsert': 'false' }, // apikey only, same as the working listing uploads: a publishable key is not a JWT and Storage rejects it as a Bearer token
+        headers: { apikey: c.key, Authorization: 'Bearer ' + session.accessToken, 'Content-Type': mime, 'x-upsert': 'false' },
         body: blob
       });
       if (!res.ok) { let t = ''; try { t = await res.text(); } catch (e) {} throw new Error('upload ' + res.status + ' ' + t.slice(0, 140)); }
@@ -29883,12 +30015,13 @@ available in the Post-Lease Hub and this chat thread.`
     }
     // Property / title documents -> legal_reviews. Returns the secret key used to check the outcome.
     async function submitPropertyDocs(entry, docs, owner) {
+      const storageSession = await window.MtGoogleAuth.getStorageSession();
       const key = rid('lr'), out = [];
       for (const d of docs) {
         const blob = await blobOf(d);
         if (!blob) throw problem('One of your files could not be read. Please upload it again.');
         const mime = check(blob, d.fileName);
-        const path = 'property/' + safe(entry.id) + '/' + key + '/' + safe(d.id) + '-' + safe(d.fileName);
+        const path = storageSession.userId + '/property/' + safe(entry.id) + '/' + key + '/' + safe(d.id) + '-' + safe(d.fileName);
         await upload(path, blob, mime);
         out.push({ label: d.label || d.id, path, mime, size: blob.size });
       }
@@ -29901,7 +30034,7 @@ available in the Post-Lease Hub and this chat thread.`
           if (!b || !b.size || b.size > MAX_BYTES) continue;
           const m = mimeOf(b, ''); if (!OK_MIME.includes(m) || m === 'application/pdf') continue;
           pn++;
-          const path = 'property/' + safe(entry.id) + '/' + key + '/photo-' + pn + '.' + (m.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+          const path = storageSession.userId + '/property/' + safe(entry.id) + '/' + key + '/photo-' + pn + '.' + (m.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
           await upload(path, b, m);
           out.push({ kind: 'photo', label: 'Photo ' + pn, path, mime: m, size: b.size, hash: await dHash(b) });
         } catch (e) { console.warn('[MainTown] photo for Legal skipped', e && e.message); }
@@ -29911,7 +30044,7 @@ available in the Post-Lease Hub and this chat thread.`
           const vb = await MediaStore.getBlob(ld.videoKey);
           if (vb && vb.size && vb.size <= 45 * 1024 * 1024) {
             const vm = vb.type || 'video/mp4';
-            const path = 'property/' + safe(entry.id) + '/' + key + '/walkthrough.' + (/webm/.test(vm) ? 'webm' : /quicktime/.test(vm) ? 'mov' : 'mp4');
+            const path = storageSession.userId + '/property/' + safe(entry.id) + '/' + key + '/walkthrough.' + (/webm/.test(vm) ? 'webm' : /quicktime/.test(vm) ? 'mov' : 'mp4');
             await upload(path, vb, vm);
             out.push({ kind: 'video', label: 'Walkthrough video', path, mime: vm, size: vb.size });
           }
@@ -29952,13 +30085,14 @@ available in the Post-Lease Hub and this chat thread.`
     }
     // KYC report: masked numbers + the photos the user uploaded, with their consent.
     async function reportKyc(userId, d, files) {
+      const storageSession = await window.MtGoogleAuth.getStorageSession();
       const rec = (appState.users && appState.users[userId]) || {}, k = rec.kyc || {};
       const key = rid('kyc'), docs = [];
       for (const kind of ['id', 'selfie']) {
         const f = files && files[kind]; if (!f) continue;
         const m = mimeOf(f, f.name);
         if (!OK_MIME.includes(m) || f.size > MAX_BYTES) continue; // skipped: unsupported type or too large
-        const path = 'kyc/' + safe(userId) + '/' + key + '-' + kind + '.' + (m.split('/')[1] || 'bin').replace('jpeg', 'jpg');
+        const path = storageSession.userId + '/kyc/' + safe(userId) + '/' + key + '-' + kind + '.' + (m.split('/')[1] || 'bin').replace('jpeg', 'jpg');
         await upload(path, f, m);
         docs.push({ kind, path, mime: m, size: f.size });
       }
@@ -30401,7 +30535,9 @@ available in the Post-Lease Hub and this chat thread.`
     claimLandlordModal.classList.add('open');
     if (window.lucide) lucide.createIcons();
   }
-  document.getElementById('claim-landlord-link').addEventListener('click', openClaimLandlordModal);
+  document.getElementById('claim-landlord-link').addEventListener('click', () => {
+    showToast('Landlord account claiming is not connected to Supabase sign-in yet. Please contact support.');
+  });
   document.getElementById('claim-cancel-btn-1').addEventListener('click', () => claimLandlordModal.classList.remove('open'));
   document.getElementById('claim-cancel-btn-2').addEventListener('click', () => claimLandlordModal.classList.remove('open'));
 
@@ -33000,40 +33136,130 @@ available in the Post-Lease Hub and this chat thread.`
   });
 
   // ---- Login: mount the matched demo account's dashboard, bypassing onboarding ----
-  function loginAsDemoUser(user) {
-    saveCurrentUser(user);
-    currentUserRole = user.role;
-    saveLastActiveRole(user.role);
-    const fullnameEl = document.getElementById('reg-fullname'); if (fullnameEl) fullnameEl.value = user.name;
-    const emailEl = document.getElementById('reg-email'); if (emailEl) emailEl.value = user.email;
-    currentUserSelfieDataUrl = null;
+  async function loginAsDemoUser(user) {
+    try {
+      if (!user || typeof user.supabaseUserId !== 'string' || !user.supabaseUserId || !['tenant', 'landlord', 'agent'].includes(user.role)) {
+        throw new Error('A valid Supabase user and permitted role are required.');
+      }
+      const auth = window.MtGoogleAuth;
+      if (!auth || typeof auth.verifyDashboardSession !== 'function') {
+        throw new Error('Supabase session verification is unavailable.');
+      }
+      const profile = await auth.verifyDashboardSession(user.supabaseUserId, user.role);
+      const authenticatedUser = Object.assign({}, user, {
+        name: profile.full_name || user.name || '',
+        email: profile.email || user.email || '',
+        role: profile.role,
+        supabaseUserId: user.supabaseUserId,
+        google: true
+      });
 
-    screenWelcome.classList.add('hidden-screen');
-    screenLogin.classList.add('hidden-screen');
-    screen1.classList.add('hidden-screen');
-    screenPartnership.classList.add('hidden-screen');
-    screen2.classList.add('hidden-screen');
-    screen3.classList.add('hidden-screen');
+      saveCurrentUser(authenticatedUser);
+      currentUserRole = authenticatedUser.role;
+      saveLastActiveRole(authenticatedUser.role);
+      const fullnameEl = document.getElementById('reg-fullname'); if (fullnameEl) fullnameEl.value = authenticatedUser.name;
+      const emailEl = document.getElementById('reg-email'); if (emailEl) emailEl.value = authenticatedUser.email;
+      currentUserSelfieDataUrl = null;
 
-    appState = loadAppState(); // pick up the freshest shared state before rendering
-    if (user.role === 'enterprise_staff' && typeof openEnterpriseDashboard === 'function') {
-      openEnterpriseDashboard();
-    } else {
-      navigateTo('screen-4');
+      screenWelcome.classList.add('hidden-screen');
+      screenLogin.classList.add('hidden-screen');
+      screen1.classList.add('hidden-screen');
+      screenPartnership.classList.add('hidden-screen');
+      screen2.classList.add('hidden-screen');
+      screen3.classList.add('hidden-screen');
+
+      appState = loadAppState();
+      let resumeSupportChat = false;
+
+try {
+  resumeSupportChat =
+    localStorage.getItem('mtr_last_screen_' + authenticatedUser.supabaseUserId) === 'screen-support-live';
+} catch (e) {}
+
+navigateTo('screen-4');
+
+if (
+  resumeSupportChat &&
+  window.MTSupportLive &&
+  typeof window.MTSupportLive.open === 'function'
+) {
+  window.MTSupportLive.open();
+}
+      showToast(`Welcome, ${authenticatedUser.name} (${roleDisplayNames[authenticatedUser.role]})`);
+      return true;
+    } catch (err) {
+      console.error('Dashboard access denied:', err);
+      showToast('Your sign-in could not be verified. Please sign in with Google again.');
+      return false;
     }
-    showToast(`Welcome, ${user.name} (${roleDisplayNames[user.role]})`);
   }
 
   // ---- Auto-relogin: on page load, if a demo session is saved, mount it directly ----
   function checkAutoRelogin() {
-    const savedUser = loadCurrentUser();
-    if (savedUser && DEMO_USERS[savedUser.id]) {
-      loginAsDemoUser(DEMO_USERS[savedUser.id]);
-    } else if (savedUser && appState.users[savedUser.id] && appState.users[savedUser.id].status === 'ACTIVE') {
-      const u = appState.users[savedUser.id];
-      loginAsDemoUser({ id: u.id, name: u.name, email: u.email, role: u.role || 'landlord' });
-    }
+  const auth = window.MtGoogleAuth;
+  if (!auth || typeof auth.restoreSession !== 'function') return;
+
+  let savedSession = null;
+
+  try {
+    savedSession = JSON.parse(
+      localStorage.getItem('mtr_sb_session') || 'null'
+    );
+  } catch (e) {}
+
+  if (!savedSession) return;
+
+  const overlay = document.createElement('div');
+
+  overlay.id = 'mtr-session-restore-overlay';
+  overlay.style.cssText = `
+    position: fixed;
+    inset: 0;
+    z-index: 999999;
+    background: #ffffff;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    font-family: Arial, sans-serif;
+    color: #222222;
+  `;
+
+  overlay.innerHTML = `
+    <div style="
+      width: 32px;
+      height: 32px;
+      border: 3px solid #e5e5e5;
+      border-top-color: #2563eb;
+      border-radius: 50%;
+      animation: mtrRestoreSpin 0.8s linear infinite;
+    "></div>
+    <div style="font-size: 15px; font-weight: 600;">
+      Restoring your session...
+    </div>
+    <div style="font-size: 12px; color: #777;">
+      Please wait
+    </div>
+  `;
+
+  if (!document.getElementById('mtr-restore-spinner-style')) {
+    const style = document.createElement('style');
+    style.id = 'mtr-restore-spinner-style';
+    style.textContent = `
+      @keyframes mtrRestoreSpin {
+        to { transform: rotate(360deg); }
+      }
+    `;
+    document.head.appendChild(style);
   }
+
+  document.body.appendChild(overlay);
+
+  Promise.resolve(auth.restoreSession()).finally(() => {
+    overlay.remove();
+  });
+}
 
 
   // ==================================================================
@@ -35371,8 +35597,8 @@ available in the Post-Lease Hub and this chat thread.`
   // ==================================================================
   // ---- Customer Service live chat (real people, answered from the admin Support Chat) ----
   // One ongoing thread per signed-in user; each new issue gets its own ticket number (MT-001001 ...).
-  // The app has no Supabase login, so the thread is protected by a random secret kept on this device:
-  // the database functions (support_open / support_send / support_fetch / support_unread) check it,
+  // Customer requests use the signed-in Supabase Auth session; the database derives the caller with auth.uid().
+  // The browser does not supply a user ID or a support-thread secret to the customer RPCs.
   // and the app never touches the tables directly. Photos, videos and PDFs go to the support-media
   // bucket and are referenced by their random link. See support_chat_migration.sql.
   // ==================================================================
@@ -35389,8 +35615,20 @@ available in the Post-Lease Hub and this chat thread.`
     const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
     const pad = n => 'MT-' + String(n).padStart(6, '0');
     const rd = (k, fb) => { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? fb : v; } catch (e) { return fb; } };
-    function rand(bytes) { const a = new Uint8Array(bytes); (window.crypto || {}).getRandomValues ? crypto.getRandomValues(a) : a.forEach((_, i) => { a[i] = Math.floor(Math.random() * 256); }); return Array.from(a, b => b.toString(16).padStart(2, '0')).join(''); }
-    function currentUid() { try { return (typeof getCurrentUserId === 'function' && getCurrentUserId()) || null; } catch (e) { return null; } }
+    function rand(bytes) {
+      if (!window.crypto || typeof window.crypto.getRandomValues !== 'function') {
+        throw new Error('secure_random_unavailable');
+      }
+      const a = new Uint8Array(bytes);
+      window.crypto.getRandomValues(a);
+      return Array.from(a, b => b.toString(16).padStart(2, '0')).join('');
+    }
+    function currentUid() {
+      try {
+        const u = (typeof loadCurrentUser === 'function' && loadCurrentUser()) || null;
+        return u && u.supabaseUserId ? String(u.supabaseUserId) : null;
+      } catch (e) { return null; }
+    }
     function profile(uid) {
       const u = (rd('maintown_app_state', {}).users || {})[uid] || {};
       let role = null; try { role = (typeof currentUserRole !== 'undefined' && currentUserRole) || u.role || null; } catch (e) {}
@@ -35398,7 +35636,26 @@ available in the Post-Lease Hub and this chat thread.`
       return { name: name, role: role, email: u.email || null, phone: u.phone || null };
     }
     async function rpc(fn, args) {
-      const r = await fetch(CFG.url + '/rest/v1/rpc/' + fn, { method: 'POST', headers: { apikey: CFG.key, 'Content-Type': 'application/json' }, body: JSON.stringify(args) });
+      const auth = window.MtGoogleAuth;
+      if (!auth || typeof auth.getStorageSession !== 'function') throw new Error('signed_out');
+      const session = await auth.getStorageSession();
+      if (!session || !session.accessToken || !session.userId) throw new Error('signed_out');
+
+      // Prevent a stale local app account from being paired with a different live Auth session.
+      const local = (typeof loadCurrentUser === 'function') ? loadCurrentUser() : null;
+      if (!local || !local.supabaseUserId || local.supabaseUserId !== session.userId) {
+        throw new Error('signed_out');
+      }
+
+      const r = await fetch(CFG.url + '/rest/v1/rpc/' + fn, {
+        method: 'POST',
+        headers: {
+          apikey: CFG.key,
+          Authorization: 'Bearer ' + session.accessToken,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(args || {})
+      });
       const t = await r.text(); let j = null; try { j = t ? JSON.parse(t) : null; } catch (e) {}
       if (!r.ok) { const e = new Error((j && (j.message || j.hint)) || ('HTTP ' + r.status)); e.status = r.status; e.code = j && j.code; throw e; }
       return j;
@@ -35423,9 +35680,8 @@ available in the Post-Lease Hub and this chat thread.`
     }
     async function ensure() {
       const uid = currentUid(); if (!uid) throw new Error('signed_out');
-      if (S.uid !== uid) { S.uid = uid; S.secret = secretFor(uid); S.msgs = []; S.lastAt = null; S.ticket = null; S.files = []; }
-      const p = profile(uid);
-      const r = await rpc('support_open', { p_user_id: uid, p_secret: S.secret, p_name: p.name, p_role: p.role, p_email: p.email, p_phone: p.phone });
+      if (S.uid !== uid) { S.uid = uid; S.msgs = []; S.lastAt = null; S.ticket = null; S.files = []; }
+      const r = await rpc('support_auth_open', {});
       if (r && r.ticket_no) S.ticket = { ticket_no: r.ticket_no, status: r.status };
     }
 
@@ -35436,23 +35692,197 @@ available in the Post-Lease Hub and this chat thread.`
       if (S.msgs.length) S.lastAt = S.msgs[S.msgs.length - 1].created_at;
       return added;
     }
-    async function pull(full) {
-      const j = await rpc('support_fetch', { p_user_id: S.uid, p_secret: S.secret, p_after: full ? null : S.lastAt });
-      if (j && j.ticket) S.ticket = j.ticket;
-      const added = merge(j && j.messages);
-      S.badge = { unread: 0 };
-      return added;
+    async function createSupportSignedUrl(path, session) {
+  const encodedPath = path
+    .split('/')
+    .map(encodeURIComponent)
+    .join('/');
+
+  const r = await fetch(
+    CFG.url + '/storage/v1/object/sign/support-attachments/' + encodedPath,
+    {
+      method: 'POST',
+      headers: {
+        apikey: CFG.key,
+        Authorization: 'Bearer ' + session.accessToken,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ expiresIn: 3600 })
+    }
+  );
+
+  const responseText = await r.text();
+  let data = null;
+
+  try {
+    data = responseText ? JSON.parse(responseText) : null;
+  } catch (e) {}
+
+  if (!r.ok || !data || typeof data.signedURL !== 'string') {
+    throw new Error('attachment_access_failed');
+  }
+
+  const signed = data.signedURL;
+  let url;
+
+  if (/^https?:\/\//i.test(signed)) {
+    url = signed;
+  } else if (signed.startsWith('/storage/v1/')) {
+    url = CFG.url + signed;
+  } else if (signed.startsWith('/')) {
+    url = CFG.url + '/storage/v1' + signed;
+  } else {
+    url = CFG.url + '/storage/v1/' + signed;
+  }
+
+  if (!url.startsWith(
+    CFG.url + '/storage/v1/object/sign/support-attachments/'
+  )) {
+    throw new Error('invalid_attachment_url');
+  }
+
+  return url;
+}
+
+async function hydrateMedia() {
+  const hasPrivateMedia = S.msgs.some(m =>
+    Array.isArray(m.media) &&
+    m.media.some(item => item && typeof item.path === 'string')
+  );
+
+  if (!hasPrivateMedia) return;
+
+  const auth = window.MtGoogleAuth;
+  if (!auth || typeof auth.getStorageSession !== 'function') {
+    return;
+  }
+
+  const session = await auth.getStorageSession();
+
+  if (
+    !session ||
+    !session.accessToken ||
+    !session.userId ||
+    session.userId !== currentUid()
+  ) {
+    return;
+  }
+
+  const ownPrefix = session.userId + '/chat/';
+  const now = Date.now();
+  const jobs = [];
+
+  S.msgs.forEach(message => {
+    if (!Array.isArray(message.media)) return;
+
+    message.media.forEach(item => {
+      if (
+        !item ||
+        typeof item.path !== 'string' ||
+        !item.path.startsWith(ownPrefix)
+      ) {
+        return;
+      }
+
+      // Reuse the cached URL until it is close to expiry.
+      if (
+        item._signedUrl &&
+        item._signedUrlExpiresAt > now + 120000
+      ) {
+        return;
+      }
+
+      jobs.push((async () => {
+        try {
+          item._signedUrl = await createSupportSignedUrl(
+            item.path,
+            session
+          );
+
+          // Refresh before the one-hour signed URL expires.
+          item._signedUrlExpiresAt = Date.now() + 50 * 60 * 1000;
+        } catch (e) {
+          item._signedUrl = null;
+          item._signedUrlExpiresAt = 0;
+          console.warn('[MainTown] Support attachment access failed.');
+        }
+      })());
+    });
+  });
+
+  await Promise.all(jobs);
+}
+
+async function pull(full) {
+  const j = await rpc('support_auth_fetch', {
+    p_after: full ? null : S.lastAt
+  });
+
+  if (j && j.ticket) S.ticket = j.ticket;
+
+  const added = merge(j && j.messages);
+
+  await hydrateMedia();
+
+  S.badge = { unread: 0 };
+  return added;
+}
+
+function mediaHtml(media) {
+  if (!Array.isArray(media) || !media.length) return '';
+
+  const ownPrefix = (currentUid() || '') + '/chat/';
+
+  const items = media.map(m => {
+    if (!m) return '';
+
+    // Existing public staff attachments remain supported.
+    let u = '';
+
+    if (
+      typeof m.url === 'string' &&
+      m.url.indexOf(PREFIX) === 0
+    ) {
+      u = m.url;
     }
 
-    function mediaHtml(media) {
-      if (!Array.isArray(media) || !media.length) return '';
-      return '<div class="sl-media">' + media.filter(m => m && typeof m.url === 'string' && m.url.indexOf(PREFIX) === 0).map(m => {
-        const u = esc(m.url);
-        if (m.type === 'image') return '<a href="' + u + '" target="_blank" rel="noopener noreferrer"><img src="' + u + '" alt="Photo" loading="lazy" onerror="this.outerHTML=\'<a class=sl-file href=' + u + ' target=_blank rel=noopener>Open photo</a>\'"></a>';
-        if (m.type === 'video') return '<video src="' + u + '" controls preload="metadata" playsinline></video>';
-        return '<a class="sl-file" href="' + u + '" target="_blank" rel="noopener noreferrer"><i data-lucide="file-text" class="w-3.5 h-3.5"></i>' + esc(m.name || 'Document') + '</a>';
-      }).join('') + '</div>';
+    // New private customer attachments use temporary signed URLs.
+    else if (
+      typeof m.path === 'string' &&
+      m.path.startsWith(ownPrefix) &&
+      typeof m._signedUrl === 'string' &&
+      m._signedUrl.indexOf(
+        CFG.url + '/storage/v1/object/sign/support-attachments/'
+      ) === 0
+    ) {
+      u = m._signedUrl;
     }
+
+    if (!u) return '';
+
+    const safeUrl = esc(u);
+
+        if (m.type === 'image') {
+      return '<a href="' + safeUrl + '" target="_blank" rel="noopener noreferrer">' +
+        '<img src="' + safeUrl + '" alt="Photo" loading="lazy"></a>';
+    }
+
+    if (m.type === 'video') {
+      return '<video src="' + safeUrl +
+        '" controls preload="metadata" playsinline></video>';
+    }
+
+    return '<a class="sl-file" href="' + safeUrl +
+      '" target="_blank" rel="noopener noreferrer">' +
+      '<i data-lucide="file-text" class="w-3.5 h-3.5"></i>' +
+      esc(m.name || 'Document') +
+      '</a>';
+  }).filter(Boolean);
+
+  if (!items.length) return '';
+
+  return '<div class="sl-media">' + items.join('') + '</div>';
+}
     function timeOf(iso) { const d = new Date(iso); return isNaN(d.getTime()) ? '' : d.toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }); }
 
     function render(stick) {
@@ -35500,7 +35930,10 @@ available in the Post-Lease Hub and this chat thread.`
 
     async function open() {
       if (!currentUid()) { try { showToast('Please sign in to chat with Customer Service'); } catch (e) {} return; }
-      navigateTo('screen-support-live');
+      try {
+  localStorage.setItem('mtr_last_screen_' + currentUid(), 'screen-support-live');
+} catch (e) {}
+navigateTo('screen-support-live');
       const nav = $('app-bottom-nav'); if (nav) nav.classList.add('hidden');
       banner(''); S.loading = true;
       if (S.uid !== currentUid()) { S.msgs = []; S.lastAt = null; S.ticket = null; }
@@ -35511,13 +35944,57 @@ available in the Post-Lease Hub and this chat thread.`
     }
 
     async function upload(file) {
-      const kind = file.type.indexOf('image/') === 0 ? 'image' : (file.type.indexOf('video/') === 0 ? 'video' : 'file');
-      const safe = String(file.name || 'file').replace(/[^A-Za-z0-9._-]+/g, '_').slice(-60) || 'file';
-      const path = 'chat/' + rand(16) + '/' + Date.now() + '-' + safe;
-      const r = await fetch(CFG.url + '/storage/v1/object/' + CFG.bucket + '/' + path, { method: 'POST', headers: { apikey: CFG.key, 'Content-Type': file.type || 'application/octet-stream', 'x-upsert': 'false' }, body: file });
-      if (!r.ok) throw new Error('upload_failed');
-      return { url: PREFIX + path, type: kind, name: file.name || 'file', size: file.size || 0 };
+  const kind = file.type.indexOf('image/') === 0
+    ? 'image'
+    : (file.type.indexOf('video/') === 0 ? 'video' : 'file');
+
+  const auth = window.MtGoogleAuth;
+  if (!auth || typeof auth.getStorageSession !== 'function') {
+    throw new Error('signed_out');
+  }
+
+  const session = await auth.getStorageSession();
+
+  if (!session || !session.accessToken || !session.userId ||
+      session.userId !== currentUid()) {
+    throw new Error('signed_out');
+  }
+
+  const safe = String(file.name || 'file')
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .slice(-60) || 'file';
+
+  const path = session.userId + '/chat/' +
+    rand(16) + '/' + Date.now() + '-' + safe;
+
+  const encodedPath = path
+    .split('/')
+    .map(encodeURIComponent)
+    .join('/');
+
+  const r = await fetch(
+    CFG.url + '/storage/v1/object/support-attachments/' + encodedPath,
+    {
+      method: 'POST',
+      headers: {
+        apikey: CFG.key,
+        Authorization: 'Bearer ' + session.accessToken,
+        'Content-Type': file.type || 'application/octet-stream',
+        'x-upsert': 'false'
+      },
+      body: file
     }
+  );
+
+  if (!r.ok) throw new Error('upload_failed');
+
+  return {
+    path: path,
+    type: kind,
+    name: file.name || 'file',
+    size: file.size || 0
+  };
+}
     async function send() {
       if (S.sending) return;
       const input = $('sl-input'); const text = (input.value || '').trim();
@@ -35526,7 +36003,7 @@ available in the Post-Lease Hub and this chat thread.`
       try {
         await ensure();
         const media = []; for (const f of S.files) media.push(await upload(f));
-        await rpc('support_send', { p_user_id: S.uid, p_secret: S.secret, p_body: text, p_media: media });
+        await rpc('support_auth_send', { p_body: text, p_media: media });
         input.value = ''; S.files = []; renderPending();
         await pull(false); render(true);
       } catch (e) { banner(e && e.message === 'upload_failed' ? 'A file could not be uploaded. Please check your connection and try again.' : friendly(e)); }
@@ -35556,7 +36033,7 @@ available in the Post-Lease Hub and this chat thread.`
       badgeBusy = true;
       try {
         const secret = secretFor(uid);
-        const j = await rpc('support_unread', { p_user_id: uid, p_secret: secret });
+        const j = await rpc('support_auth_unread', {});
         const changed = JSON.stringify(j) !== JSON.stringify(S.badge);
         S.badge = j || { unread: 0 };
         if (changed) { const l = $('msg-thread-list'); const row = l && l.querySelector('[data-sl]'); if (row) { const tmp = document.createElement('div'); tmp.innerHTML = pinned(); row.replaceWith(tmp.firstChild); if (window.lucide) lucide.createIcons(); } }
